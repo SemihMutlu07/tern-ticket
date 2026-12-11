@@ -55,3 +55,30 @@ Same problem, solved elsewhere — nothing here is a Tern block panel:
 ## Limits
 
 Panels are panes; the Tern sidebar is chrome and cannot host a plugin. Hiding the sidebar also removes session switching.
+
+## Design: idea → task → issue
+
+Captured from tsk (`smarzban/tsk`, MIT) and Linear's scope model.
+
+**Model.** Human status is the source of truth, never derived from agent state:
+`inbox → open → ready → started → blocked → review → done`. Every ticket gets a board-wide
+number (`T12`) that is never reused. A ticket carries: title, scope (why + what changes),
+acceptance criteria, steps, blocker (`after`), project, milestone (`YYYY-MM`), and one
+GitHub issue number.
+
+**Flow.**
+1. `n` in the panel writes a raw line — the whole thought, no fields (`inbox`).
+2. An agent drafts scope: title, why, what changes, acceptance criteria → `open`.
+3. You press `a` to approve. Approval is the only gate; nothing reaches GitHub without it.
+4. On approval the local ticket becomes `ready` and `gh issue create` runs; the issue
+   number is written back and shown as `#42` in the panel.
+5. `Enter` on a ticket dispatches it: `tern new tab -- omp @<ticket>.md`, tab id stored
+   on the ticket. `ctrl+d` marks done; cleanup only closes what it opened.
+
+**GitHub.** Dry-run is the default (`kv["live"] ~= true`); every call is logged shell-quoted
+to `pending-gh.log`. Token comes from `GH_TOKEN` → `tern.secrets` → ambient `gh auth`, never
+argv. Idempotent via title search before create; exit codes follow tsk's contract
+(`0` done, `1` refusals, `2` usage, `3` storage — read back before retrying).
+
+**Why not just tsk.** tsk is its own TUI. This runs inside Tern as a block panel, beside the
+agent pane, with the ticket dispatched into that same window.
