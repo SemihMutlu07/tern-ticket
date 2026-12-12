@@ -6,7 +6,25 @@ Linear-like flow without an account, a server, or a network call.
 
 ## Status
 
-Prototype, read-only. The panel renders a list from `~/.local/state/tern/plugin-data/ticket-board/tickets.jsonl`; `r` re-reads it. Nothing is written yet.
+First working prototype (0.3.0). The panel renders the tickets from `~/.local/state/tern/plugin-data/ticket-board/tickets.jsonl` grouped by status — count tiles on top, one selectable table per status, and a detail card for the selected ticket — and writes back through `tickets.jsonl.tmp` + `mv -f`, never in place.
+
+| Key | Action |
+| --- | --- |
+| `↑`/`↓` or `j`/`k`, click | move selection |
+| `s` | cycle status `inbox → open → doing → review → done` |
+| `b` | block / unblock (remembers `prev_status`) |
+| `ctrl+d` | mark done |
+| `n` / `e` | new ticket / edit title — type inline in the dock, `Enter` saves, `esc` cancels |
+| `d` / `a` / `c` | draft (agent proposes `draft_*`, status stays inbox until it writes) / approve (`draft → open`, guesses apply only if confirmed) / confirm guessed project |
+| `⇧R` | research pass on an approved ticket (status unchanged, findings recorded) |
+| `Enter` | dispatch: writes `<id>.md` next to the data file (hand-back section regenerated each dispatch), opens the ticket's agent (`omp`/`opencode`/`agy`, project cwd from `projects.jsonl`) in a new tab **without stealing focus**, remembers the agent pane id. Refused from `inbox`/`draft` — approve first |
+| `r` | re-read the file |
+
+Tests: `luau tests/run.luau` (plain `luau`, stubbed `tern`; logic split `host.luau` → `board.luau` + pure `model.luau` so the real block runs under the stub) and `python3 tests/handback_test.py`.
+
+**Agent hand-back (tsk-style):** the dispatched agent never edits `tickets.jsonl` and never sets `done`. The ticket file's generated hand-back section tells it to run `python3 handback.py --store <store> status <id> review --done "…" --check "…"` (or `blocked --why "…"`); exit codes `0` recorded / `1` refused / `2` usage / `3` storage. The panel polls the store (length+hash, 250 ms) and picks hand-backs up without `r` — human status stays the source of truth, and `done` is always the human's key. Note: Settings › Agents › Notifications → **Bring to the middle** off, or a waiting agent in another tab takes the keyboard.
+
+**Draft pipeline (Linear-lite):** `n` captures a raw thought (`raw` kept verbatim, `inbox`) → `d` sends a drafting agent that only writes `draft_*` fields via `handback.py draft` (status → `draft`; guessed project/priority stay unapplied) → `c` confirms the project guess → `a` approves (`draft → open`, canonical fields applied, stale drafts refused by `draft_base` hash) → optional `⇧R` research (`handback.py research`, open only) → `Enter` launches the ticket's agent in its project cwd. Dispatch cwd comes from an optional `projects.jsonl` registry beside the store (`{slug,name,cwd,aliases,milestones[]}`); every transition appends a `checkpoints[]` entry in the same atomic save, so the pipeline is resumable from the ticket line alone.
 
 ## Install
 
@@ -17,7 +35,7 @@ tern plugin list | grep ticket-board      # expect: 1 blocks … ready
 mkdir -p ~/.local/state/tern/plugin-data/ticket-board
 ```
 
-Open with `Ctrl+Shift+P` → **Open Ticket Board**. (`Alt+Shift+T` is bound but unverified — see TODO.)
+Open with `Ctrl+Shift+P` → **Open Ticket Board**: it opens in its own tab, never over the focused pane, and running the command while a board tab is already open just focuses that tab — so after closing the tab, the same command brings it back. `Ctrl+Alt+O` and the **Tickets** widget-bar button instead open it as a vertical split on the right of the current tab. Rows are clickable (select, double-click to dispatch, right-click menu), and the detail card has Dispatch/Status/Block/Edit/Done buttons.
 
 ## Data
 
@@ -27,17 +45,18 @@ Open with `Ctrl+Shift+P` → **Open Ticket Board**. (`Alt+Shift+T` is bound but 
 {"id":"T-001","title":"…","status":"doing","priority":"P0"}
 ```
 
-Statuses: `open`, `doing`, `review`, `done`, `blocked`. Writes will go through `tern.fs.write(path..".tmp")` + `mv -f`, never in place.
+Statuses: `inbox`, `open`, `doing`, `review`, `done` (the `s` flow), plus `blocked` as a side state (`b`, with `prev_status` recorded). Optional fields the panel shows when present: `priority`, `project`, `milestone` (`YYYY-MM`), `issue` (GitHub number), `tab` (dispatched tab id). Writes go through `tern.fs.write(path..".tmp")` + `mv -f`, never in place.
 
 ## TODO
 
-- [ ] status cycle with a key (`s`), persisted atomically
-- [ ] new ticket (`n`), edit title (`e`)
-- [ ] `Enter` → `tern new tab -- omp @<ticket>.md`, remember the tab id
-- [ ] project labels and monthly milestone (`YYYY-MM`) grouping
-- [ ] verify `Alt+Shift+T`; if a preset owns it, use `keybinds` in `settings.json`
+- [x] status cycle with a key (`s`), persisted atomically (tmp + `mv -f`)
+- [x] new ticket (`n`), edit title (`e`)
+- [x] `Enter` → `tern new tab -- omp @<ticket>.md`, remember the tab id
+- [x] grouping by status (sections per status; optional `project`/`milestone` columns appear only when a ticket uses them)
+- [ ] grouping/filtering by project label and monthly milestone (`YYYY-MM`)
+- [x] reopen chord: `Ctrl+Alt+O` (+ physical `key_o` for the tr layout) verified free in every layer and registered without a left-out warning; `Alt+Shift+T` is eaten by the XKB layout switch on this machine
 - [ ] optional GitHub sync, dry-run by default, token never in argv
-- [ ] tests under plain `luau` with stubbed `tern`
+- [x] tests under plain `luau` with stubbed `tern` (`luau tests/run.luau`)
 
 ## Prior art
 
