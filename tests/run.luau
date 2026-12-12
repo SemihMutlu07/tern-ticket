@@ -1,7 +1,6 @@
 --!strict
 -- Plain-`luau` tests with a stubbed `tern`: `luau tests/run.luau` from the
--- repo root. The stub keeps files in a table, `mv` really renames in it,
--- and `tern new tab` answers the JSON the dispatch parser expects. The
+-- repo root. The stub keeps files in a table and applies single-row saves. The
 -- JSON stub only handles flat ticket objects without commas/quotes in
 -- values, which is all these tests put in a title.
 
@@ -18,6 +17,24 @@ local function has(text: string, needle: string, label: string)
 	checks += 1
 	if not string.find(text, needle, 1, true) then
 		error(string.format("FAIL %s: %q not in %q", label, needle, text), 2)
+	end
+end
+local function absent(text: string, needle: string, label: string)
+	checks += 1
+	if string.find(text, needle, 1, true) then
+		error(string.format("FAIL %s: %q unexpectedly in %q", label, needle, text), 2)
+	end
+end
+local function count(text: string, needle: string): number
+	local n = 0
+	local pos = 1
+	while true do
+		local first, last = string.find(text, needle, pos, true)
+		if first == nil then
+			return n
+		end
+		n += 1
+		pos = last + 1
 	end
 end
 
@@ -45,6 +62,61 @@ has(
 	"GitHub: #42",
 	"markdown issue"
 )
+
+-- dispatch markdown: one managed body, only the active kind's instructions,
+-- and human text outside the markers survives every re-dispatch.
+local dispatch_opts = { helper = "/plugin/handback.py", store = "/data/tickets.jsonl", projects = { "tern-ticket" } }
+local flow: model.Ticket = {
+	id = "T-040",
+	title = "Approved title",
+	status = "open",
+	raw = "raw ask",
+	description = "why this exists",
+	scope = "Approved scope",
+	acceptance = { "it works" },
+	labels = { "kind:bug" },
+}
+local draft_md = model.dispatch_markdown(nil, flow, dispatch_opts, "draft")
+has(draft_md, "# T-040: Approved title", "fresh draft has the current title")
+has(draft_md, "Do NOT implement", "fresh draft carries the draft contract")
+has(draft_md, "draft T-040", "fresh draft names the draft command")
+local noted_draft = draft_md .. "\nHuman note: keep me\n"
+local research_md = model.dispatch_markdown(noted_draft, flow, dispatch_opts, "research")
+has(research_md, "Research — ground", "research replaces the draft instructions")
+absent(research_md, "Do NOT implement", "research removes the draft contract")
+absent(research_md, "draft T-040", "research removes the draft command")
+has(research_md, "Human note: keep me", "research keeps human notes")
+local impl_md = model.dispatch_markdown(research_md, flow, dispatch_opts, "impl")
+absent(impl_md, "Research — ground", "impl removes stale research instructions")
+absent(impl_md, "Do NOT implement", "impl removes stale draft instructions")
+absent(impl_md, "draft T-040", "impl removes the obsolete draft command")
+has(impl_md, "Hand-back — run this", "impl writes the hand-back contract")
+has(impl_md, "- Status: open", "impl regenerates the status")
+has(impl_md, "Approved scope", "impl regenerates the approved scope")
+has(impl_md, "Human note: keep me", "impl keeps human notes")
+flow.scope = "New scope after review"
+local rescoped = model.dispatch_markdown(impl_md, flow, dispatch_opts, "impl")
+has(rescoped, "New scope after review", "re-dispatch picks up the updated scope")
+absent(rescoped, "Approved scope", "re-dispatch replaces the old scope")
+local redraft = model.dispatch_markdown(rescoped, flow, dispatch_opts, "draft")
+has(redraft, "Do NOT implement", "redraft restores the draft contract")
+absent(redraft, "Hand-back — run this", "redraft removes the impl hand-back")
+absent(redraft, "Research — ground", "redraft removes stale research")
+has(redraft, "New scope after review", "redraft keeps the current scope")
+has(redraft, "Human note: keep me", "redraft keeps human notes")
+local repeated = model.dispatch_markdown(redraft, flow, dispatch_opts, "draft")
+eq(count(repeated, model.DRAFT_START), 1, "repeated draft has one managed draft section")
+eq(count(repeated, model.DRAFT_END), 1, "repeated draft closes it once")
+has(repeated, "Human note: keep me", "repeated draft keeps human notes")
+-- a pre-managed (legacy) file is migrated: current fields win, notes stay
+local legacy = "# T-040: Old title\n\n- Status: inbox\n- Priority: P2\n\n## Scope\n\n\n## Notes\n\nkeep this note\n"
+local migrated = model.dispatch_markdown(legacy, flow, dispatch_opts, "impl")
+has(migrated, "# T-040: Approved title", "legacy migration writes the current title")
+has(migrated, "- Status: open", "legacy migration writes the current status")
+absent(migrated, "- Status: inbox", "legacy migration drops the old status")
+absent(migrated, "# T-040: Old title", "legacy migration drops the old title")
+has(migrated, "New scope after review", "legacy migration writes the current scope")
+has(migrated, "keep this note", "legacy migration keeps user notes")
 local grouped = model.grouped({
 	{ id = "T-001", status = "doing" },
 	{ id = "T-002", status = "open" },
@@ -87,7 +159,7 @@ local files: { [string]: string } = {
 local runs: { { string } } = {}
 
 local function encode(value: any): string
-	local keys = { "id", "title", "status", "priority", "project", "milestone", "issue", "tab", "pane", "prev_status", "agent", "cwd", "raw", "labels", "after", "description", "scope", "acceptance", "steps", "approved_at", "created_at", "draft_title", "draft_scope", "draft_acceptance", "draft_project", "draft_priority", "draft_milestone", "draft_type", "draft_labels", "draft_questions", "draft_confirmed", "draft_at", "draft_base", "research", "sources", "researched_at", "hb_done", "hb_checks", "hb_why", "hb_at" }
+	local keys = { "id", "title", "status", "priority", "project", "milestone", "issue", "tab", "pane", "prev_status", "agent", "cwd", "raw", "labels", "after", "description", "scope", "acceptance", "steps", "approved_at", "created_at", "draft_title", "draft_scope", "draft_acceptance", "draft_project", "draft_priority", "draft_milestone", "draft_type", "draft_labels", "draft_questions", "draft_confirmed", "draft_at", "draft_base", "research", "sources", "researched_at", "hb_done", "hb_checks", "hb_why", "hb_at", "visual", "before_png", "proposal_png", "after_png", "preserve", "revision_note" }
 	local array_keys: { [string]: boolean } = {
 		hb_checks = true, draft_acceptance = true, draft_labels = true,
 		draft_questions = true, draft_confirmed = true, labels = true,
@@ -105,6 +177,8 @@ local function encode(value: any): string
 				table.insert(parts, string.format("%q:[%s]", k, table.concat(items, ",")))
 			elseif type(v) == "number" then
 				table.insert(parts, string.format("%q:%d", k, v))
+			elseif type(v) == "boolean" then
+				table.insert(parts, string.format("%q:%s", k, if v then "true" else "false"))
 			else
 				table.insert(parts, string.format("%q:%q", k, tostring(v)))
 			end
@@ -130,6 +204,10 @@ local function decode(text: string): { [string]: any }
 			local v = model.trim(raw)
 			if string.sub(v, 1, 1) == '"' then
 				out[k] = string.match(v, '^"(.*)"$')
+			elseif v == "true" then
+				out[k] = true
+			elseif v == "false" then
+				out[k] = false
 			else
 				out[k] = tonumber(v)
 			end
@@ -156,12 +234,17 @@ local function flush_timers()
 	end
 end
 
+local read_paths: { string } = {}
+local read_limits: { number? } = {}
+
 -- luau-lsp is fine with the real types; the stub only needs the shape.
 local tern_stub: any = {
 	plugin = { data = "/data", dir = "/plugin" },
 	json = { encode = encode, decode = decode },
 	fs = {
-		read = function(path: string): string
+		read = function(path: string, max_bytes: number?): string
+			table.insert(read_paths, path)
+			table.insert(read_limits, max_bytes)
 			local content = files[path]
 			if content == nil then
 				error("no such file: " .. path)
@@ -178,9 +261,22 @@ local tern_stub: any = {
 	process = {
 		run = function(argv: { string }, _opts: any, cb: (any, any) -> ())
 			table.insert(runs, argv)
-			if argv[1] == "mv" then
-				files[argv[4]] = files[argv[3]]
-				files[argv[3]] = nil
+			if argv[5] == "board-save" then
+				local line = _opts.stdin
+				local id = decode(line).id
+				local rows = {}
+				local found = false
+				for row in string.gmatch(files[argv[4]], "[^\n]+") do
+					if decode(row).id == id then
+						row = line
+						found = true
+					end
+					table.insert(rows, row)
+				end
+				if not found then
+					table.insert(rows, line)
+				end
+				files[argv[4]] = table.concat(rows, "\n") .. "\n"
 				cb({ status = 0, stdout = "", stderr = "" }, nil)
 			elseif argv[1] == "tern" then
 				cb({ status = 0, stdout = '{"tab":4242,"pane":99}', stderr = "" }, nil)
@@ -282,6 +378,11 @@ function cx:toast(level: string, text: string, sub: string?)
 	table.insert(self.toasts, level .. ":" .. text .. ":" .. (sub or ""))
 end
 function cx:render() end
+local blob_calls: { { bytes: string, mime: string } } = {}
+function cx:blob(bytes: string, mime: string): string
+	table.insert(blob_calls, { bytes = bytes, mime = mime })
+	return "blob-" .. tostring(#blob_calls)
+end
 
 local function key(state: any, name: string, text: string?, ctrl: boolean?)
 	return captured.key(state, { name = name, text = text, ctrl = ctrl or false, alt = false, shift = false, meta = false }, cx)
@@ -478,6 +579,7 @@ local t002 = by_id(state, "T-002")
 t002.status = "draft"
 t002.draft_title = "Stale"
 t002.draft_base = "bogus"
+state.view = "all" -- a draft is hidden from My issues; the gate test needs it selected
 goto_id(state, "T-002")
 key(state, "a")
 has(state.message or "", "stale or unbased", "stale draft refuses approval")
@@ -508,6 +610,7 @@ t002r.draft_base = nil
 t002.status = "doing"
 t002.draft_title = nil
 t002.draft_base = nil
+state.view = "my"
 
 -- auto-reload: an external write (agent hand-back) lands without pressing r
 goto_id(state, "T-010")
@@ -520,6 +623,18 @@ flush_timers()
 eq(by_id(state, "T-002").status, "review", "auto-reload picks up hand-back")
 eq(by_id(state, "T-002").hb_done, "agent claims done", "auto-reload carries hb fields")
 eq(ticket_at_selection(state).id, "T-010", "auto-reload preserves selection by id")
+
+-- a hand-back that clears the last pending revision note also clears the
+-- gate message that said approval waits for a fresh proposal.
+state.message = "revision pending — press d to redraft; approval is blocked until the fresh proposal lands"
+local external_note = string.gsub(external, '"hb_done":"agent claims done"', '"hb_done":"agent claims done","revision_note":"Make it blue"')
+files["/data/tickets.jsonl"] = external_note
+flush_timers()
+eq(state.message ~= nil, true, "pending revision keeps the gate message")
+files["/data/tickets.jsonl"] = external
+flush_timers()
+eq(state.message, nil, "fresh hand-back clears the stale revision message")
+state.message = nil
 
 -- reload picks up the file as saved
 key(state, "r")
@@ -584,6 +699,37 @@ eq(has_kind(captured.view(state, { cols = 84 }).main, "stats"), false, "cols=84 
 eq(has_kind(captured.view(state, { cols = 100 }).main, "stats"), false, "cols=100 uses the stats line (tiles would wrap)")
 eq(has_kind(captured.view(state, { cols = 100 }).main, "kv"), true, "cols=100 uses kv-inline stats")
 eq(has_kind(captured.view(state, { cols = 83 }).main, "stats"), false, "cols=83 is narrow")
+
+-- views are filters over the same store; the old table stays as All issues
+eq(state.view, "my", "starts on My issues")
+texts = {}
+flatten(captured.view(state, cx).main, texts)
+local my_text = table.concat(texts, " ")
+eq(string.find(my_text, "T-002", 1, true) ~= nil, true, "review ticket is in My issues")
+eq(string.find(my_text, "T-001", 1, true), nil, "done ticket is hidden from My issues")
+key(state, "v")
+eq(state.view, "inbox", "v cycles to Inbox")
+key(state, "v")
+eq(state.view, "project", "v cycles to Projects")
+by_id(state, "T-011").project = "other"
+key(state, "p")
+eq(state.project_filter, "other", "p picks the first project")
+texts = {}
+flatten(captured.view(state, cx).main, texts)
+local project_text = table.concat(texts, " ")
+eq(string.find(project_text, "T-011", 1, true) ~= nil, true, "project view shows its ticket")
+eq(string.find(project_text, "T-012", 1, true), nil, "project view hides another project's ticket")
+key(state, "p")
+eq(state.project_filter, "tern-ticket", "p advances the project filter")
+key(state, "p")
+eq(state.project_filter, nil, "p wraps back to every project")
+captured.event(state, { ev = "action", act = "view-inbox" }, cx)
+eq(state.view, "inbox", "nav button switches view")
+key(state, "v")
+key(state, "v")
+eq(state.view, "all", "views cycle on to All issues")
+key(state, "v")
+eq(state.view, "my", "views cycle back to My issues")
 local function text_nodes(n: any, out: { string })
 	if type(n) ~= "table" then
 		return
@@ -624,5 +770,346 @@ eq(has_kind(captured.view(state, cx).layer, "overlay"), true, "overlay layer ren
 key(state, "escape")
 eq(state.detail_open, false, "esc closes detail overlay")
 eq(captured.view(state, cx).layer, nil, "overlay gone after esc")
+
+local current = ticket_at_selection(state)
+local prior = current.status
+current.resume = { last = "Read the evidence", next = "Choose a layout", session = "ses_abc" }
+texts = {}
+flatten(captured.view(state, { cols = 40 }).main, texts)
+has(table.concat(texts, " "), "Choose a layout", "next action visible in a narrow split")
+texts = {}
+flatten(captured.view(state, { cols = 60 }).dock, texts)
+has(table.concat(texts, " "), "Choose a layout", "next action stays visible below a long list")
+key(state, "g")
+eq(kv_store["resume-intent"].session, "ses_abc", "resume navigates to the linked conversation")
+eq(current.status, prior, "resume does not approve or dispatch")
+key(state, "o")
+eq(current.agent, "opencode", "switch dispatch runner")
+key(state, "o")
+eq(current.agent, "omp", "switch back to omp")
+
+-- visual workflow: opt-in draft, cached selected images, revision gate,
+-- approval retaining visual metadata, and before/after on review.
+local visual: any = { id = "T-030", title = "Visual ask", status = "inbox", raw = "Visual ask" }
+table.insert(state.tickets, visual)
+state.view = "all"
+state.project_filter = nil
+goto_id(state, "T-030")
+
+local orig_draft_section = model.draft_section
+local seen_draft: any = nil
+local seen_visual_flag: any = "unset"
+model.draft_section = function(t: any, helper: any, store: any, projects: any, visual_flag: any)
+	seen_draft = t
+	seen_visual_flag = visual_flag
+	return orig_draft_section(t, helper, store, projects)
+end
+captured.event(state, { ev = "action", act = "visual-draft" }, cx)
+model.draft_section = orig_draft_section
+eq(seen_draft.id, "T-030", "visual draft hands the ticket to model.draft_section")
+eq(seen_draft.visual, true, "agent prompt sees visual=true before launch")
+eq(seen_visual_flag, nil, "model.draft_section signature is unchanged")
+local vintent = kv_store["dispatch-intent"]
+eq(type(vintent), "table", "visual draft leaves a dispatch intent")
+eq(vintent.kind, "draft", "visual draft uses the normal draft kind")
+eq(vintent.ticket, "T-030", "visual draft intent names the ticket")
+eq(by_id(state, "T-030").status, "inbox", "visual draft does not change status")
+eq(type(files["/data/T-030.md"]), "string", "visual draft wrote the prompt file")
+has(files["/data/T-030.md"], "Draft — visual proposal first", "prompt carries the visual draft contract")
+has(files["/data/T-030.md"], "--proposal", "prompt asks for a proposal screenshot")
+kv_store["dispatch-intent"] = nil
+kv_store["dispatch-result"] = { ticket = "T-030", pane = 777 }
+flush_timers()
+visual = by_id(state, "T-030")
+eq(visual.pane, 777, "visual draft pane recorded")
+eq(visual.visual, true, "visual flag persists after the tab opens")
+has(saved_json(), '"visual":true', "visual flag saved in the row")
+
+local before_d = string.rep("a", 64)
+local proposal_d = string.rep("b", 64)
+local after_d = string.rep("c", 64)
+files["/data/visuals/" .. before_d .. ".png"] = "BEFORE"
+files["/data/visuals/" .. proposal_d .. ".png"] = "PROPOSAL"
+files["/data/visuals/" .. after_d .. ".png"] = "AFTER"
+visual.status = "draft"
+visual.draft_title = "Visual ask accepted"
+visual.draft_scope = "Ask: Visual ask"
+visual.draft_acceptance = { "the proposal matches the before shot" }
+visual.draft_base = tern_stub.sha256("Visual ask")
+visual.before_png = before_d
+visual.proposal_png = proposal_d
+visual.preserve = "Keep the nav"
+visual.revision_note = nil
+
+local function collect_images(n: any, out: { any })
+	if type(n) ~= "table" then
+		return
+	end
+	if n.k == "image" then
+		table.insert(out, n)
+	end
+	for k, v in n do
+		if k ~= "p" then
+			collect_images(v, out)
+		end
+	end
+end
+
+table.clear(blob_calls)
+table.clear(read_paths)
+table.clear(read_limits)
+texts = {}
+local visual_main = captured.view(state, cx).main
+flatten(visual_main, texts)
+local visual_text = table.concat(texts, " ")
+has(visual_text, "Visual · proposal not applied", "draft card marks the proposal unapplied")
+has(visual_text, "Preserve", "preserve text is labelled")
+has(visual_text, "Keep the nav", "preserve text is shown")
+local imgs: { any } = {}
+collect_images(visual_main, imgs)
+eq(#imgs, 2, "draft shows before and proposal images")
+eq(imgs[1].p.alt, "Before — T-030", "before image has an accessible name")
+eq(imgs[2].p.alt, "Proposal — T-030", "proposal image has an accessible name")
+eq(imgs[1].p.max.h, "10lines", "images are height bounded")
+eq(#blob_calls, 2, "both selected images were sent as blobs")
+eq(blob_calls[1].mime, "image/png", "images are sent as PNG")
+eq(blob_calls[1].bytes, "BEFORE", "before bytes come from the digest file")
+eq(read_limits[1], 8 * 1024 * 1024, "image reads are bounded")
+captured.view(state, cx)
+eq(#blob_calls, 2, "image blobs are cached by digest, not re-read per render")
+
+visual.revision_note = "Make header sticky"
+texts = {}
+flatten(captured.view(state, cx).main, texts)
+local revise_text = table.concat(texts, " ")
+has(revise_text, "Revision requested", "pending revision is visible")
+has(revise_text, "Make header sticky", "pending revision note is visible")
+
+-- only the selected ticket's pictures load
+local other_d = string.rep("f", 64)
+files["/data/visuals/" .. other_d .. ".png"] = "OTHER"
+local other: any = {
+	id = "T-031",
+	title = "Other visual",
+	status = "draft",
+	raw = "Other visual",
+	visual = true,
+	draft_title = "Other visual",
+	draft_base = tern_stub.sha256("Other visual"),
+	before_png = other_d,
+	proposal_png = proposal_d,
+	preserve = "Other stays",
+}
+table.insert(state.tickets, other)
+goto_id(state, "T-030")
+table.clear(blob_calls)
+captured.view(state, cx)
+eq(state.image_blobs[other_d], nil, "unselected visual image is not loaded")
+local saw_other = false
+for _, call in blob_calls do
+	if call.bytes == "OTHER" then
+		saw_other = true
+	end
+end
+eq(saw_other, false, "unselected image bytes never reach the pane")
+goto_id(state, "T-031")
+captured.view(state, cx)
+eq(state.image_blobs[other_d] ~= nil, true, "selecting another ticket loads its image")
+
+-- visual inbox/draft cannot enter implementation with s, b or Ctrl+D:
+-- only approval (a) applies the proposal, and it needs the whole contract.
+goto_id(state, "T-031")
+key(state, "s")
+eq(by_id(state, "T-031").status, "draft", "s cannot leave a visual draft")
+has(state.message or "", "cannot bypass", "s names the visual approval gate")
+key(state, "b")
+eq(by_id(state, "T-031").status, "draft", "b cannot block a visual draft into open later")
+has(state.message or "", "cannot bypass", "b names the visual approval gate")
+key(state, "d", nil, true)
+eq(by_id(state, "T-031").status, "draft", "Ctrl+D cannot close a visual draft without approval")
+has(state.message or "", "cannot bypass", "done names the visual approval gate")
+by_id(state, "T-031").status = "inbox"
+key(state, "s")
+eq(by_id(state, "T-031").status, "inbox", "s cannot open a visual inbox ticket")
+key(state, "b")
+eq(by_id(state, "T-031").status, "inbox", "b cannot block a visual inbox ticket")
+key(state, "d", nil, true)
+eq(by_id(state, "T-031").status, "inbox", "Ctrl+D cannot bypass a visual inbox ticket")
+by_id(state, "T-031").status = "draft"
+
+-- graceful missing files and invalid references (never a path)
+goto_id(state, "T-030")
+visual = by_id(state, "T-030")
+local missing_d = string.rep("d", 64)
+visual.proposal_png = missing_d
+table.clear(blob_calls)
+table.clear(read_paths)
+texts = {}
+flatten(captured.view(state, cx).main, texts)
+has(table.concat(texts, " "), "Proposal image missing", "missing proposal stays graceful")
+local tried_missing = false
+for _, path in read_paths do
+	if string.find(path, missing_d, 1, true) then
+		tried_missing = true
+	end
+end
+eq(tried_missing, true, "missing digest was read once from the visuals folder")
+table.clear(read_paths)
+visual.before_png = "../../etc/passwd"
+visual.proposal_png = proposal_d
+texts = {}
+flatten(captured.view(state, cx).main, texts)
+has(table.concat(texts, " "), "invalid reference", "a non-digest reference is refused")
+for _, path in read_paths do
+	eq(string.find(path, "passwd", 1, true), nil, "an invalid reference never reaches the filesystem")
+end
+visual.before_png = before_d
+
+-- revise inline persists the note, keeps the draft and prior images
+	captured.event(state, { ev = "action", act = "revise" }, cx)
+	eq(state.mode, "revise", "Revise uses the inline edit mode")
+	eq(state.draft, "Make header sticky", "Revise pre-fills the pending note")
+	key(state, "enter")
+visual = by_id(state, "T-030")
+eq(visual.revision_note, "Make header sticky", "revision note persisted")
+eq(visual.status, "draft", "revision keeps the draft")
+eq(visual.before_png, before_d, "revision keeps the prior before image")
+eq(visual.proposal_png, proposal_d, "revision keeps the prior proposal")
+key(state, "a")
+has(state.message or "", "revision pending", "approval refuses a pending revision")
+eq(by_id(state, "T-030").status, "draft", "refused approval leaves the draft")
+
+-- no visual approval without a proposal image
+visual = by_id(state, "T-030")
+visual.revision_note = nil
+local saved_proposal = visual.proposal_png
+visual.proposal_png = nil
+key(state, "a")
+has(state.message or "", "no proposal image", "approval refuses a visual draft without a proposal")
+eq(by_id(state, "T-030").status, "draft", "missing proposal leaves the draft")
+visual.proposal_png = saved_proposal
+local saved_before = visual.before_png
+visual.before_png = nil
+key(state, "a")
+has(state.message or "", "no before image", "approval refuses a visual draft without a before")
+eq(by_id(state, "T-030").status, "draft", "missing before leaves the draft")
+visual.before_png = saved_before
+local saved_preserve = visual.preserve
+visual.preserve = "   "
+key(state, "a")
+has(state.message or "", "no preserve", "approval refuses a visual draft without preserve text")
+eq(by_id(state, "T-030").status, "draft", "missing preserve leaves the draft")
+visual.preserve = saved_preserve
+
+-- d redrafts with the revision note and the visual contract still on
+visual.revision_note = "Make header sticky"
+local seen_redraft: any = nil
+local orig_redraft_section = model.draft_section
+model.draft_section = function(t: any, helper: any, store: any, projects: any)
+	seen_redraft = t
+	return orig_redraft_section(t, helper, store, projects)
+end
+key(state, "d")
+model.draft_section = orig_redraft_section
+eq(seen_redraft.id, "T-030", "d redrafts the visual ticket")
+eq(seen_redraft.visual, true, "d keeps the visual contract")
+eq(seen_redraft.revision_note, "Make header sticky", "d carries the revision note")
+eq(kv_store["dispatch-intent"].kind, "draft", "d redrafts as a draft")
+has(files["/data/T-030.md"], "Human revision note", "redraft prompt carries the revision note")
+has(files["/data/T-030.md"], "Make header sticky", "redraft prompt quotes the note")
+eq(by_id(state, "T-030").status, "draft", "redraft dispatch leaves status alone")
+kv_store["dispatch-intent"] = nil
+kv_store["dispatch-result"] = { ticket = "T-030", pane = 778 }
+flush_timers()
+visual = by_id(state, "T-030")
+eq(visual.revision_note, "Make header sticky", "note survives until a fresh hand-back")
+eq(visual.before_png, before_d, "redraft keeps prior images")
+
+-- a fresh hand-back clears the note; approval retains visual metadata
+local fresh_d = string.rep("e", 64)
+files["/data/visuals/" .. fresh_d .. ".png"] = "FRESH"
+visual = by_id(state, "T-030")
+visual.revision_note = nil
+visual.proposal_png = fresh_d
+visual.draft_base = tern_stub.sha256("Visual ask")
+key(state, "a")
+visual = by_id(state, "T-030")
+eq(visual.status, "open", "fresh visual draft approves to open")
+eq(visual.visual, true, "approval retains visual")
+eq(visual.before_png, before_d, "approval retains the before image")
+eq(visual.proposal_png, fresh_d, "approval retains the proposal image")
+eq(visual.preserve, "Keep the nav", "approval retains preserve text")
+eq(visual.revision_note, nil, "approval does not invent a revision note")
+
+-- review shows before / proposal / after
+visual.status = "review"
+visual.after_png = after_d
+goto_id(state, "T-030")
+table.clear(blob_calls)
+texts = {}
+flatten(captured.view(state, cx).main, texts)
+local review_text = table.concat(texts, " ")
+has(review_text, "Before", "review names the before image")
+has(review_text, "Proposal", "review names the proposal image")
+has(review_text, "After", "review names the after image")
+imgs = {}
+collect_images(captured.view(state, cx).main, imgs)
+eq(#imgs, 3, "review shows before, proposal and after")
+
+-- visual draft is refused outside inbox/draft
+visual.status = "open"
+captured.event(state, { ev = "action", act = "visual-draft" }, cx)
+has(state.message or "", "visual draft only from inbox", "visual draft refuses approved tickets")
+
+-- end-to-end cross-kind re-dispatch through the real board stub:
+-- draft -> approve -> research -> impl must leave one current body, only the
+-- active instructions, and the human note appended outside the managed block.
+local cross_id = "T-040"
+local cross_path = "/data/" .. cross_id .. ".md"
+local cross = {
+	id = cross_id,
+	title = "Cross kind flow",
+	status = "inbox",
+	raw = "Cross kind flow",
+}
+table.insert(state.tickets, cross)
+state.view = "all"
+goto_id(state, cross_id)
+key(state, "d")
+local cross_draft_md = files[cross_path]
+has(cross_draft_md, "Do NOT implement", "draft dispatch writes the draft contract")
+has(cross_draft_md, "draft " .. cross_id, "draft dispatch names the draft command")
+files[cross_path] = cross_draft_md .. "\nMy human note\n"
+kv_store["dispatch-result"] = { ticket = cross_id, pane = 900 }
+flush_timers()
+cross = by_id(state, cross_id)
+cross.status = "draft"
+cross.draft_title = "Cross kind approved"
+cross.draft_scope = "Ask: Cross kind flow then implemented scope"
+cross.draft_acceptance = { "the flow works" }
+cross.draft_base = tern_stub.sha256(cross.raw or cross.title or "")
+key(state, "a")
+eq(by_id(state, cross_id).status, "open", "cross-kind draft approves to open")
+kv_store["dispatch-intent"] = nil
+captured.key(state, { name = "r", shift = true, ctrl = false, alt = false, meta = false }, cx)
+local cross_research_md = files[cross_path]
+has(cross_research_md, "Research — ground", "research dispatch writes research instructions")
+absent(cross_research_md, "Do NOT implement", "research removes the draft contract")
+absent(cross_research_md, "Hand-back — run this", "research removes the impl hand-back")
+has(cross_research_md, "My human note", "research keeps the human note")
+kv_store["dispatch-result"] = { ticket = cross_id, pane = 901 }
+flush_timers()
+eq(by_id(state, cross_id).status, "open", "research leaves the approved status alone")
+kv_store["dispatch-intent"] = nil
+key(state, "enter")
+local cross_impl_md = files[cross_path]
+has(cross_impl_md, "# " .. cross_id .. ": Cross kind approved", "impl regenerates the approved title")
+has(cross_impl_md, "implemented scope", "impl regenerates the approved scope")
+has(cross_impl_md, "- Status: open", "impl regenerates the current status")
+has(cross_impl_md, "Hand-back — run this", "impl restores the hand-back contract")
+absent(cross_impl_md, "Research — ground", "impl removes stale research instructions")
+absent(cross_impl_md, "Do NOT implement", "impl removes the stale draft contract")
+absent(cross_impl_md, "draft " .. cross_id, "impl removes the obsolete draft command")
+has(cross_impl_md, "My human note", "impl keeps the human note")
 
 print(string.format("PASS %d checks", checks))

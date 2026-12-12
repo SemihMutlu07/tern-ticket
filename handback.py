@@ -20,12 +20,23 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
+import struct
 import sys
 import tempfile
 import time
+import zlib
 from datetime import datetime, timezone
 
 LOCK_TIMEOUT_S = 5.0
+MAX_PNG_BYTES = 4 * 1024 * 1024
+MAX_PNG_DIM = 8192
+MAX_PNG_PIXELS = 50_000_000
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+class VisualError(Exception):
+    pass
 
 
 def err(msg):
@@ -56,6 +67,117 @@ def default_store():
     xdg = os.environ.get("XDG_STATE_HOME")
     base = xdg or os.path.join(os.path.expanduser("~"), ".local", "state")
     return os.path.join(base, "tern", "plugin-data", "ticket-board", "tickets.jsonl")
+
+
+def visuals_dir(store):
+    return os.path.join(os.path.dirname(os.path.abspath(store)), "visuals")
+
+
+def inspect_png(path):
+    """Validate a complete local PNG and return its lowercase sha256 digest.
+
+    Bounded to MAX_PNG_BYTES, must be a regular file whose chunk stream is
+    well formed: signature, leading IHDR with sane dimensions, valid chunk
+    CRCs, at least one IDAT, and a final IEND. A header-only or truncated
+    file is not an image, so it can never be stored as evidence.
+    """
+    if not path:
+        raise VisualError("image path is empty")
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        raise VisualError(f"cannot read image {path}: {exc.strerror or exc}")
+    if not stat.S_ISREG(info.st_mode):
+        raise VisualError(f"not a regular file: {path}")
+    if info.st_size > MAX_PNG_BYTES:
+        raise VisualError(f"image larger than {MAX_PNG_BYTES} bytes: {path}")
+    if info.st_size < 33:
+        raise VisualError(f"not a PNG: {path}")
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(MAX_PNG_BYTES + 1)
+    except OSError as exc:
+        raise VisualError(f"cannot read image {path}: {exc.strerror or exc}")
+    if len(data) > MAX_PNG_BYTES:
+        raise VisualError(f"image larger than {MAX_PNG_BYTES} bytes: {path}")
+    if not data.startswith(PNG_SIGNATURE) or len(data) < 33:
+        raise VisualError(f"not a PNG: {path}")
+    if data[8:12] != b"\x00\x00\x00\r" or data[12:16] != b"IHDR":
+        raise VisualError(f"PNG has no leading IHDR chunk: {path}")
+    width, height = struct.unpack(">II", data[16:24])
+    if width == 0 or height == 0:
+        raise VisualError(f"PNG has zero dimensions: {path}")
+    if (width > MAX_PNG_DIM or height > MAX_PNG_DIM
+            or width * height > MAX_PNG_PIXELS):
+        raise VisualError(
+            f"PNG dimensions {width}x{height} exceed "
+            f"{MAX_PNG_DIM}x{MAX_PNG_DIM}/{MAX_PNG_PIXELS}px: {path}"
+        )
+    offset = 8
+    saw_idat = False
+    last = None
+    while offset < len(data):
+        if offset + 12 > len(data):
+            raise VisualError(f"truncated PNG chunk: {path}")
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        kind = data[offset + 4:offset + 8]
+        end = offset + 12 + length
+        if end > len(data):
+            raise VisualError(f"truncated PNG chunk: {path}")
+        body = data[offset + 8:offset + 8 + length]
+        crc = struct.unpack(">I", data[end - 4:end])[0]
+        if crc != (zlib.crc32(kind + body) & 0xFFFFFFFF):
+            raise VisualError(f"PNG chunk CRC mismatch: {path}")
+        if kind == b"IDAT":
+            saw_idat = True
+        if kind == b"IEND" and length != 0:
+            raise VisualError(f"PNG has a malformed IEND chunk: {path}")
+        last = kind
+        offset = end
+    if last != b"IEND" or offset != len(data):
+        raise VisualError(f"incomplete PNG (no final IEND chunk): {path}")
+    if not saw_idat:
+        raise VisualError(f"incomplete PNG (no IDAT data): {path}")
+    return hashlib.sha256(data).hexdigest()
+
+
+def _copy_png(store, path, digest):
+    """Atomically put validated bytes at <store-dir>/visuals/<digest>.png."""
+    target_dir = visuals_dir(store)
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+    except OSError as exc:
+        raise VisualError(f"cannot create visuals directory: {exc.strerror or exc}")
+    dest = os.path.join(target_dir, digest + ".png")
+    if os.path.exists(dest):
+        return digest
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(MAX_PNG_BYTES + 1)
+    except OSError as exc:
+        raise VisualError(f"cannot read image {path}: {exc.strerror or exc}")
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise VisualError(f"image changed while copying: {path}")
+    fd, tmp = tempfile.mkstemp(prefix=".vis.tmp.", dir=target_dir)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return digest
+
+
+def store_visuals(store, paths):
+    """Validate every PNG before copying any, so a bad input leaves no clutter."""
+    digests = [inspect_png(path) for path in paths]
+    return [_copy_png(store, path, digest) for path, digest in zip(paths, digests)]
 
 
 def acquire_lock(store):
@@ -130,6 +252,46 @@ def write_atomically(store, lines):
         raise
 
 
+def cmd_board_save(args):
+    """Compare and replace one board row, never a stale whole-file snapshot."""
+    line = sys.stdin.read().rstrip("\n")
+    try:
+        row = json.loads(line)
+        ticket_id = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(ticket_id, str) or not ticket_id or "\n" in line:
+            raise ValueError("expected one ticket with an id")
+        fd = acquire_lock(args.store)
+        if fd is None:
+            raise StoreError("store lock timeout")
+        try:
+            lines = [] if args.revision == "new" and not os.path.exists(args.store) else read_lines(args.store)
+            index, _ = find_target(lines, ticket_id)
+            revision = "new" if index is None else hashlib.sha256(
+                lines[index].strip().encode("utf-8")
+            ).hexdigest()
+            if revision != args.revision:
+                if index is not None and lines[index] == line:
+                    return 0
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(args.store)),
+                    prefix="conflict-", suffix=".jsonl", delete=False,
+                ) as recovery:
+                    recovery.write(line + "\n")
+                err(f"{ticket_id} changed elsewhere; local edit saved to {recovery.name}")
+                return 1
+            if index is None:
+                lines.append(line)
+            else:
+                lines[index] = line
+            write_atomically(args.store, lines)
+            return 0
+        finally:
+            os.close(fd)
+    except (ValueError, OSError, StoreError) as exc:
+        err(str(exc))
+        return 3
+
+
 def cmd_show(args):
     store = args.store
     if not os.path.exists(store):
@@ -161,6 +323,9 @@ def cmd_status(args):
         if not args.check:
             err("review requires at least one --check")
             return 2
+        if any(not c or not c.strip() for c in args.check):
+            err("review --check values must not be blank")
+            return 2
     if target == "blocked" and (not args.why or not args.why.strip()):
         err("blocked requires --why")
         return 2
@@ -191,19 +356,50 @@ def cmd_status(args):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         if target == "review":
+            visual = bool(obj.get("visual"))
+            if visual and not args.after:
+                err(f"visual review requires --after (an implementation screenshot)")
+                return 2
+            if args.after and not visual:
+                err("--after only applies to visual tickets")
+                return 2
+            after_digest = None
+            if args.after:
+                try:
+                    after_digest = inspect_png(args.after)
+                except VisualError as exc:
+                    err(str(exc))
+                    return 2
+                if after_digest in (obj.get("before_png"), obj.get("proposal_png")):
+                    err("--after matches the before/proposal image; "
+                        "hand back the implemented result instead")
+                    return 2
             if current == "doing":
                 pass
             elif current == "review":
-                if obj.get("hb_done") == args.done and obj.get("hb_checks") == args.check:
+                if (obj.get("hb_done") == args.done
+                        and obj.get("hb_checks") == args.check
+                        and (not visual or obj.get("after_png") == after_digest)):
                     print(f"{args.ticket} already recorded as review")
                     return 0
+                err(f"refused: {args.ticket} is already in review with a different "
+                    "hand-back; a human must reopen it before another review")
+                return 1
             else:
                 err(f"refused: agent cannot move {args.ticket} from {current} to review "
                     "(only doing -> review; a human unblocks or dispatches first)")
                 return 1
+            if after_digest:
+                try:
+                    _copy_png(store, args.after, after_digest)
+                except VisualError as exc:
+                    err(str(exc))
+                    return 2
             obj["status"] = "review"
             obj["hb_done"] = args.done
             obj["hb_checks"] = list(args.check)
+            if after_digest:
+                obj["after_png"] = after_digest
             obj.pop("hb_why", None)
             obj["hb_at"] = now
             append_checkpoint(obj, "review_opened")
@@ -290,6 +486,32 @@ def _locked_update(store, ticket_id, mutate):
         os.close(lock_fd)
 
 
+def cmd_checkpoint(args):
+    """Save a resumable handoff without approving or changing ticket status."""
+    if not args.last.strip() or not args.next.strip():
+        err("checkpoint needs both --last and --next")
+        return 2
+
+    def mutate(obj):
+        note = {"last": args.last.strip(), "next": args.next.strip()}
+        if args.session:
+            note["session"] = args.session
+            note["cwd"] = os.path.abspath(args.cwd)
+            if args.pane:
+                note["pane"] = args.pane
+        elif obj.get("resume"):
+            note = {**obj["resume"], **note}
+        if obj.get("resume") != note:
+            obj["resume"] = note
+            append_checkpoint(obj, "handoff", note)
+        return 0
+
+    code, _ = _locked_update(args.store, args.ticket, mutate)
+    if code == 0:
+        print(f"{args.ticket} checkpoint saved")
+    return code
+
+
 def cmd_draft(args):
     if not args.title or not args.title.strip():
         err("draft requires --title")
@@ -300,6 +522,20 @@ def cmd_draft(args):
     if not args.acceptance:
         err("draft requires at least one --acceptance")
         return 2
+    if any(not a or not a.strip() for a in args.acceptance):
+        err("draft --acceptance values must not be blank")
+        return 2
+    if any(not v or not v.strip() for v in args.label):
+        err("draft --label values must not be blank")
+        return 2
+    if any(not v or not v.strip() for v in args.question):
+        err("draft --question values must not be blank")
+        return 2
+    visual_args = bool(args.before or args.proposal or args.preserve)
+    if visual_args and not (args.before and args.proposal
+                            and args.preserve and args.preserve.strip()):
+        err("visual draft requires --before, --proposal and --preserve together")
+        return 2
 
     def mutate(obj):
         current = obj.get("status") or "open"
@@ -307,12 +543,26 @@ def cmd_draft(args):
             err(f"refused: agent can only draft inbox tickets (found {current}); "
                 "a human approves or reopens first")
             return 1
+        wants_visual = bool(obj.get("visual")) or visual_args
+        if wants_visual and not visual_args:
+            err("visual ticket requires --before, --proposal and --preserve")
+            return 2
+        digests = None
+        if visual_args:
+            try:
+                digests = store_visuals(args.store, (args.before, args.proposal))
+            except VisualError as exc:
+                err(str(exc))
+                return 2
         raw = obj.get("raw") or obj.get("title") or ""
         # A re-draft replaces the whole proposal: stale optionals and
         # confirmations must not survive it (a human edit of the old draft
         # is recoverable from the md diff, a silently confirmed guess is not).
         for key in [k for k in obj if k.startswith("draft_")]:
             del obj[key]
+        # A fresh proposal has no verified implementation yet; the previous
+        # cycle's after image must not linger as evidence for it.
+        obj.pop("after_png", None)
         obj["status"] = "draft"
         obj["draft_title"] = args.title
         obj["draft_scope"] = args.scope
@@ -329,8 +579,15 @@ def cmd_draft(args):
             obj["draft_labels"] = list(args.label)
         if args.question:
             obj["draft_questions"] = list(args.question)
+        if digests is not None:
+            obj["visual"] = True
+            obj["before_png"], obj["proposal_png"] = digests
+            obj["preserve"] = args.preserve.strip()
         obj["draft_base"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         obj["draft_at"] = now_iso()
+        # A fresh visual draft answers the human's revision note; a partial,
+        # invalid or failed draft must leave the note and old images in place.
+        obj.pop("revision_note", None)
         append_checkpoint(obj, "drafted", {"fields": ["title", "scope", "acceptance"]})
         return 0
 
@@ -343,6 +600,9 @@ def cmd_draft(args):
 def cmd_research(args):
     if not args.summary or not args.summary.strip():
         err("research requires --summary")
+        return 2
+    if any(not s or not s.strip() for s in args.source):
+        err("research --source values must not be blank")
         return 2
 
     def mutate(obj):
@@ -370,12 +630,24 @@ def main(argv=None):
                         help="path to tickets.jsonl")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    p_save = sub.add_parser("board-save", help="save one JSON ticket from the panel on stdin")
+    p_save.add_argument("revision", help="SHA-256 of the original row, or new")
+
+    p_note = sub.add_parser("checkpoint", help="record where to resume, without changing status")
+    p_note.add_argument("ticket")
+    p_note.add_argument("--last", required=True)
+    p_note.add_argument("--next", required=True)
+    p_note.add_argument("--session", help="OpenCode ses_ id or OMP UUID")
+    p_note.add_argument("--cwd", default=".")
+    p_note.add_argument("--pane", type=int)
+
     p_status = sub.add_parser("status", help="move a ticket to review or blocked")
     p_status.add_argument("ticket")
     p_status.add_argument("status_to", choices=["review", "blocked"])
     p_status.add_argument("--done", default="")
     p_status.add_argument("--check", action="append", default=[])
     p_status.add_argument("--why", default="")
+    p_status.add_argument("--after", default="", help="implementation screenshot (visual tickets)")
 
     p_show = sub.add_parser("show", help="print one ticket as JSON")
     p_show.add_argument("ticket")
@@ -391,6 +663,9 @@ def main(argv=None):
     p_draft.add_argument("--milestone", default="")
     p_draft.add_argument("--label", action="append", default=[])
     p_draft.add_argument("--question", action="append", default=[])
+    p_draft.add_argument("--before", default="", help="current-state PNG (visual draft)")
+    p_draft.add_argument("--proposal", default="", help="proposal PNG (visual draft)")
+    p_draft.add_argument("--preserve", default="", help="what stays unchanged (visual draft)")
 
     p_research = sub.add_parser("research", help="record findings on an approved ticket")
     p_research.add_argument("ticket")
@@ -399,6 +674,10 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     # argparse exits 2 on its own usage errors, matching the contract.
+    if args.cmd == "board-save":
+        return cmd_board_save(args)
+    if args.cmd == "checkpoint":
+        return cmd_checkpoint(args)
     if args.cmd == "show":
         return cmd_show(args)
     if args.cmd == "draft":

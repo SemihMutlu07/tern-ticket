@@ -1,5 +1,18 @@
 /* Ticket Board layout: grouped list beside the selected ticket's card.
    Scoped to this plugin's block surface, like omp-stats' stats.css. */
+[data-surface='plugin.ticket-board.board'] .tb-workspace {
+	display: flex;
+	gap: 16px;
+	align-items: flex-start;
+}
+[data-surface='plugin.ticket-board.board'] .tb-rail {
+	flex: 0 0 150px;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-main {
+	flex: 1 1 auto;
+	min-width: 0;
+}
 [data-surface='plugin.ticket-board.board'] .tb-split {
 	display: flex;
 	flex-wrap: wrap;
@@ -16,6 +29,11 @@
 	min-width: 0;
 }
 [data-surface='plugin.ticket-board.board'] [data-role='tb.actions'] {
+	flex-wrap: wrap;
+	row-gap: 6px;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] [data-role='tb.nav'] {
 	flex-wrap: wrap;
 	row-gap: 6px;
 	min-width: 0;

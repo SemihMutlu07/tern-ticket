@@ -50,12 +50,20 @@ export type Ticket = {
 	sources: { string }?,
 	researched_at: string?,
 	checkpoints: { Checkpoint }?,
+	resume: { last: string, next: string, session: string?, cwd: string?, pane: number? }?,
 	created_at: string?,
 	-- Agent hand-back record (set by handback.py, never by editing by hand):
 	hb_done: string?, -- what the agent claims it completed (status review)
 	hb_checks: { string }?, -- checks the agent ran, with results
 	hb_why: string?, -- why the agent is blocked (status blocked)
 	hb_at: string?, -- ISO-8601 UTC of the last hand-back
+	-- Visual pipeline (approved on a draft like any ticket; `a` retains these):
+	visual: boolean?, -- visual proposal required before implementation
+	before_png: string?, -- sha256 of the captured BEFORE screenshot (visual)
+	proposal_png: string?, -- sha256 of the proposed mockup screenshot (visual)
+	after_png: string?, -- sha256 of the verified AFTER screenshot (visual, review)
+	preserve: string?, -- what must not change, stated by the human/agent draft
+	revision_note: string?, -- human "Revise" note; `a` is gated until a fresh draft
 }
 
 local model = {}
@@ -193,60 +201,168 @@ local function shell_quote(s: string): string
 	return "'" .. string.gsub(s, "'", "'\\''") .. "'"
 end
 
+-- Directory holding the store; screenshots live beside it in `visuals/`.
+local function store_dir(store: string): string
+	return string.match(store, "^(.*)/[^/]*$") or "."
+end
+
+-- Only a real sha256 hex digest may become a path (never a traversal).
+function model.is_png_digest(digest: string?): boolean
+	return digest ~= nil and #digest == 64 and string.match(digest, "^[0-9a-f]+$") ~= nil
+end
+
+-- Resolve one screenshot digest to `<store-dir>/visuals/<sha256>.png`.
+-- Board and Markdown both use this; nil means there is no usable image.
+function model.visual_path(store: string, digest: string?): string?
+	if not model.is_png_digest(digest) then
+		return nil
+	end
+	return store_dir(store) .. "/visuals/" .. (digest :: string) .. ".png"
+end
+
+function model.trim(s: string): string
+	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+-- Collapse a captured thought to the single line shown back as the ask.
+local function one_line(s: string): string
+	return model.trim((string.gsub(s, "%s+", " ")))
+end
+
+-- Draft sections are ordered for readability; the visual variant is defined
+-- beside the plain one and called through this forward declaration.
+local visual_draft_section: (Ticket, string, string, string) -> string
+
 -- The cooperative hand-back contract embedded in every dispatched ticket
 -- file (tsk-style): the agent reports review/blocked itself via
 -- handback.py and stops; a human sets done. Regenerated on each dispatch
 -- between the markers, so agent edits elsewhere in the file survive.
 function model.handback_section(t: Ticket, helper: string, store: string): string
 	local id = t.id or "T-000"
-	-- Define the command once (HB=); every later use is $HB. Saves ~70
-	-- tokens per dispatch vs repeating the full prefix three times.
-	local hb = "HB=python3 " .. shell_quote(helper) .. " --store " .. shell_quote(store)
-	return table.concat({
+	local hb = "python3 " .. shell_quote(helper) .. " --store " .. shell_quote(store)
+	local visual = t.visual == true
+	local lines: { string } = {
 		model.HANDBACK_START,
 		"## Hand-back — run this when you finish (or get blocked)",
 		"",
+	}
+	if visual then
+		local scope = if t.scope ~= nil and t.scope ~= "" then t.scope else "(none recorded)"
+		local acceptance = "(none recorded)"
+		if t.acceptance ~= nil and #t.acceptance > 0 then
+			local items: { string } = {}
+			for _, criterion in t.acceptance do
+				table.insert(items, "- [ ] " .. criterion)
+			end
+			acceptance = table.concat(items, "\n")
+		end
+		local preserve = if t.preserve ~= nil and t.preserve ~= "" then t.preserve else "(none recorded)"
+		local before = model.visual_path(store, t.before_png) or "(not recorded)"
+		local proposal = model.visual_path(store, t.proposal_png) or "(not recorded)"
+		for _, line in {
+			"## Approved visual contract — implement exactly this, then prove it",
+			"",
+			"This is a visual ticket. Build the approved proposal; do not redesign",
+			"it in code, and do not silently change the scope, acceptance or",
+			"`What stays` text below.",
+			"",
+			"Scope:",
+			"",
+			scope,
+			"",
+			"Acceptance:",
+			"",
+			acceptance,
+			"",
+			"What stays: " .. preserve,
+			"",
+			"Before: " .. before,
+			"Proposal: " .. proposal,
+			"",
+			"Visual checks run only in an isolated oma-use background session —",
+			"never on the live desktop, never with the user's cursor, keyboard or",
+			"clipboard:",
+			"",
+			"    oma-use bg start --session ticket-" .. id,
+			"    oma-use bg run --wait -- <app or command>",
+			"    oma-use bg shot --out \"/abs/after.png\"",
+			"",
+		} do
+			table.insert(lines, line)
+		end
+	end
+	local review = "    " .. hb .. " status " .. id .. " review --done \"<what you completed>\" --check \"<a check you ran and its result>\""
+	if visual then
+		review = review .. " --after \"/abs/after.png\""
+	end
+	for _, line in {
 		"Human status is the source of truth: you never mark a ticket done, and",
 		"you never edit tickets.jsonl yourself. Hand your result back with:",
 		"",
-		"    " .. hb,
+		"Before pausing, save a concise checkpoint (add --session <id> if known):",
+		"",
+		"    " .. hb .. " checkpoint " .. id .. " --last \"<verified state>\" --next \"<one action>\"",
 		"",
 		"Finished, ready for human review:",
 		"",
-		"    $HB status " .. id .. " review --done \"<what you completed>\" --check \"<a check you ran and its result>\"",
+		review,
 		"",
 		"Blocked:",
 		"",
-		"    $HB status " .. id .. " blocked --why \"<what blocks you, and what you need>\"",
+		"    " .. hb .. " status " .. id .. " blocked --why \"<what blocks you, and what you need>\"",
 		"",
 		"Rules:",
 		"- review requires --done and at least one --check (--check is repeatable;",
 		"  send the full list each time, it replaces the previous one).",
+	} do
+		table.insert(lines, line)
+	end
+	if visual then
+		for _, line in {
+			"- Visual review also requires --after: a fresh absolute .png captured",
+			"  AFTER the change in the isolated bg session. Never reuse the before",
+			"  or proposal image, and never claim a visual check you did not run.",
+			"- If you cannot verify visually (no bg session, the app will not start,",
+			"  the approved proposal is unclear), hand back blocked with --why —",
+			"  never fake an after.",
+		} do
+			table.insert(lines, line)
+		end
+	end
+	for _, line in {
 		"- blocked requires --why.",
 		"- Exit 0: recorded — stop and summarise in chat. Exit 1: refused — do not",
 		"  retry; say why in chat. Exit 2: your arguments were wrong — fix and rerun",
-		"  once. Exit 3: store problem — run `$HB show " .. id .. "` to read",
+		"  once. Exit 3: store problem — run `" .. hb .. " show " .. id .. "` to read",
 		"  the ticket back, then retry once; if it still fails, stop and report it.",
 		"- If `python3` is not found, stop and report in chat — never edit",
 		"  tickets.jsonl by hand, and never paste secrets into --done/--why.",
 		"- Never set done. A human sets done after review.",
 		model.HANDBACK_END,
 		"",
-	}, "\n")
+	} do
+		table.insert(lines, line)
+	end
+	return table.concat(lines, "\n")
 end
 
 model.DRAFT_START = "<!-- tern-ticket-draft:start -->"
 model.DRAFT_END = "<!-- tern-ticket-draft:end -->"
 model.RESEARCH_START = "<!-- tern-ticket-research:start -->"
 model.RESEARCH_END = "<!-- tern-ticket-research:end -->"
+model.BODY_START = "<!-- tern-ticket-body:start -->"
+model.BODY_END = "<!-- tern-ticket-body:end -->"
 
 -- The drafting contract: the agent proposes draft_* fields via
 -- `handback.py draft` and stops; a human approves with `a`. Guessed
 -- project/priority/milestone need evidence or stay blank.
 function model.draft_section(t: Ticket, helper: string, store: string, projects: { string }): string
 	local id = t.id or "T-000"
-	local hb = "HB=python3 " .. shell_quote(helper) .. " --store " .. shell_quote(store)
+	local hb = "python3 " .. shell_quote(helper) .. " --store " .. shell_quote(store)
 	local known = if #projects > 0 then table.concat(projects, ", ") else "(none registered)"
+	if t.visual then
+		return visual_draft_section(t, hb, store, known)
+	end
 	return table.concat({
 		model.DRAFT_START,
 		"## Draft — turn this raw thought into a proper issue (then stop)",
@@ -254,8 +370,7 @@ function model.draft_section(t: Ticket, helper: string, store: string, projects:
 		"Read the ticket above and the repo it belongs to. Do NOT implement.",
 		"Propose a better title, scope, and acceptance criteria by running:",
 		"",
-		"    " .. hb,
-		"    $HB draft " .. id .. " --title \"<verb-first outcome>\" --scope \"<why + what changes>\" --acceptance \"<testable criterion>\" --acceptance \"<another>\"",
+		"    " .. hb .. " draft " .. id .. " --title \"<verb-first outcome>\" --scope \"<why + what changes>\" --acceptance \"<testable criterion>\" --acceptance \"<another>\"",
 		"",
 		"Rules:",
 		"- Keep the user's words: put the raw ask verbatim at the top of --scope",
@@ -269,12 +384,113 @@ function model.draft_section(t: Ticket, helper: string, store: string, projects:
 		"  for anything the raw thought genuinely does not answer.",
 		"- Exit 0: draft recorded for human approval — stop and summarise.",
 		"  Exit 1: refused — do not retry; say why. Exit 2: fix args, rerun once.",
-		"  Exit 3: run `$HB show " .. id .. "`, read back, retry once.",
+		"  Exit 3: run `" .. hb .. " show " .. id .. "`, read back, retry once.",
 		"- Never set done, never edit tickets.jsonl by hand, never implement.",
 		model.DRAFT_END,
 		"",
 	}, "\n")
 end
+
+-- A visual ticket drafts a screenshot proposal instead of only text: the
+-- agent captures the current state, draws a .png mockup, and states what must
+-- stay. Nothing is implemented until a human approves the draft.
+function visual_draft_section(t: Ticket, hb: string, store: string, known: string): string
+	local id = t.id or "T-000"
+	local ask = one_line(t.raw or t.title or "")
+	local lines: { string } = {
+		model.DRAFT_START,
+		"## Draft — visual proposal first (then stop)",
+		"",
+		"This is a visual ticket: the human asked for a look before any code.",
+		"Investigate read-only, capture the current state, and propose a visual",
+		"mockup. Do NOT implement — do not change the app or its files — before",
+		"a human approves this draft.",
+		"",
+	}
+	if ask ~= "" then
+		table.insert(lines, "Ask (verbatim, one line): " .. ask)
+		table.insert(lines, "")
+	end
+	if t.revision_note ~= nil and t.revision_note ~= "" then
+		for _, line in {
+			"Human revision note — this redraft must address it:",
+			"",
+			"    " .. model.trim(t.revision_note),
+			"",
+		} do
+			table.insert(lines, line)
+		end
+	end
+	local before_prior = model.visual_path(store, t.before_png)
+	local proposal_prior = model.visual_path(store, t.proposal_png)
+	if before_prior ~= nil or proposal_prior ~= nil then
+		table.insert(lines, "Previous submission (kept until this redraft lands; improve it):")
+		if before_prior ~= nil then
+			table.insert(lines, "- Before: " .. before_prior)
+		end
+		if proposal_prior ~= nil then
+			table.insert(lines, "- Proposal: " .. proposal_prior)
+		end
+		if t.preserve ~= nil and t.preserve ~= "" then
+			table.insert(lines, "- What stays: " .. t.preserve)
+		end
+		table.insert(lines, "")
+	end
+	for _, line in {
+		"1. Inspect the repo and the current screen/state read-only.",
+		"2. Capture the BEFORE and the proposal only in an isolated oma-use",
+		"   background session (hidden Wayland seat, own cursor/keyboard/clipboard):",
+		"",
+		"       oma-use bg start --session ticket-" .. id,
+		"       oma-use bg run --wait -- <app or command>",
+		"       oma-use bg shot --out \"/abs/before.png\"",
+		"",
+		"   Never screenshot or drive the live desktop.",
+		"3. Draw the proposal as a real .png mockup of the intended result: real",
+		"   layout and labels, with the words that must stay written on it. No",
+		"   fake \"after\" — the after exists only after approved implementation.",
+		"4. If one decision blocks a good proposal, ask it in one line (one",
+		"   --question); never invent the answer.",
+		"",
+		"Hand back the proposal (then stop):",
+		"",
+		"    " .. hb .. " draft " .. id .. " --title \"<verb-first outcome>\" \\",
+		"      --scope \"<Ask: … then why + what changes>\" \\",
+		"      --acceptance \"<testable criterion>\" --acceptance \"<another>\" \\",
+		"      --before \"/abs/before.png\" --proposal \"/abs/proposal.png\" \\",
+		"      --preserve \"what stays: …\"",
+		"",
+		"Rules:",
+		"- A visual draft requires all three: --before, --proposal and --preserve.",
+		"  Pass absolute .png paths (quote them if they contain spaces). The",
+		"  board's \"Visual draft\" action sets this mode explicitly; passing these",
+		"  flags also opts in.",
+		"- --before is the real current state; --proposal is the mockup. Keep the",
+		"  before, proposal and preserve from the previous round unless the human",
+		"  asks for a different approach.",
+		"- --preserve plainly states what must not change; the mockup must show it.",
+		"- Keep the user's words verbatim at the top of --scope under `Ask:`;",
+		"  ground every claim in the repo (cite path:line if you can).",
+		"- At least one --acceptance, each checkable afterwards; for visual work",
+		"  include how before/proposal/after will be compared.",
+		"- Project MAY be one of: " .. known .. ". Pass --project <slug> only with",
+		"  evidence in the raw text; otherwise omit it (blank beats a guess).",
+		"- Optional: --type bug|feature|chore|research, --priority P0|P1|P2,",
+		"  --milestone YYYY-MM, --label kind:bug (repeatable), --question \"…\".",
+		"- Exit 0: draft recorded for human approval — stop and summarise.",
+		"  Exit 1: refused — do not retry; say why. Exit 2: fix args, rerun once.",
+		"  Exit 3: run `" .. hb .. " show " .. id .. "`, read back, retry once.",
+		"- Never approve yourself, never set done, never edit tickets.jsonl by",
+		"  hand, and never implement before approval.",
+		model.DRAFT_END,
+		"",
+	} do
+		table.insert(lines, line)
+	end
+	return table.concat(lines, "\n")
+end
+
+model.visual_draft_section = visual_draft_section
 
 function model.research_section(t: Ticket, helper: string, store: string): string
 	local id = t.id or "T-000"
@@ -316,8 +532,10 @@ function model.splice_handback(existing: string, section: string): string
 	return model.splice_section(existing, section, model.HANDBACK_START, model.HANDBACK_END)
 end
 
--- The file `Enter` hands to the agent (`omp @<this>`): title, the fields the
--- board knows, and empty scope sections for the agent to draft into.
+-- The authoritative ticket body: title, every field the board knows, and the
+-- canonical problem/scope/acceptance/steps/research. It sits between managed
+-- markers so a re-dispatch can regenerate it without touching text the human
+-- or agent wrote outside the block.
 function model.ticket_markdown(t: Ticket, opts: { helper: string, store: string }?): string
 	local function field(label: string, value: any): string
 		if value == nil or value == "" then
@@ -338,6 +556,10 @@ function model.ticket_markdown(t: Ticket, opts: { helper: string, store: string 
 		after = "- After: " .. table.concat(t.after, ", ") .. "\n"
 	end
 	local agent = field("Agent", t.agent)
+	local visual = ""
+	if t.visual then
+		visual = "- Visual: yes (before/proposal required; after required on review)\n"
+	end
 	local problem = ""
 	if t.description ~= nil and t.description ~= "" then
 		problem = "\n## Problem\n\n" .. t.description .. "\n"
@@ -371,6 +593,7 @@ function model.ticket_markdown(t: Ticket, opts: { helper: string, store: string 
 		.. field("Project", t.project)
 		.. field("Milestone", t.milestone)
 		.. agent
+		.. visual
 		.. labels
 		.. after
 		.. issue
@@ -382,14 +605,118 @@ function model.ticket_markdown(t: Ticket, opts: { helper: string, store: string 
 	if string.sub(md, -2) ~= "\n\n" then
 		md = md .. "\n"
 	end
+	local managed = model.BODY_START .. "\n" .. md .. model.BODY_END .. "\n"
 	if opts ~= nil then
-		md = md .. "\n" .. model.handback_section(t, opts.helper, opts.store)
+		managed = managed .. "\n" .. model.handback_section(t, opts.helper, opts.store)
 	end
-	return md
+	return managed
 end
 
-function model.trim(s: string): string
-	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+-- Text worth keeping from a pre-managed dispatch file: drop the generated
+-- title and field lines, keep everything else (notes, edits, headings).
+function model.legacy_notes(existing: string): string
+	local fields = { Status = true, Priority = true, Project = true, Milestone = true, Agent = true, Visual = true, Labels = true, After = true, GitHub = true }
+	local generated = { Problem = true, Scope = true, ["Acceptance criteria"] = true, Steps = true, Research = true }
+	local lines: { string } = {}
+	for line in string.gmatch(existing .. "\n", "(.-)\r?\n") do
+		table.insert(lines, line)
+	end
+	local kept: { string } = {}
+	local first_content = true
+	local i = 1
+	while i <= #lines do
+		local line = lines[i]
+		local trimmed = model.trim(line)
+		local heading = string.match(trimmed, "^##%s+(.+)$")
+		if heading ~= nil and generated[model.trim(heading)] then
+			-- A generated section with no body is pure stale skeleton: drop it.
+			-- Non-empty bodies may be human edits, so keep those verbatim.
+			local j = i + 1
+			local nonempty = false
+			while j <= #lines and string.match(model.trim(lines[j]), "^##%s+") == nil do
+				if model.trim(lines[j]) ~= "" then
+					nonempty = true
+				end
+				j += 1
+			end
+			if nonempty then
+				for k = i, j - 1 do
+					table.insert(kept, lines[k])
+				end
+			end
+			i = j
+		else
+			local drop = false
+			if first_content and trimmed ~= "" then
+				first_content = false
+				if string.match(trimmed, "^#%s*[%w%-]+:") ~= nil then
+					drop = true
+				end
+			end
+			local field = string.match(trimmed, "^%- ([%a]+):")
+			if field ~= nil and fields[field] then
+				drop = true
+			end
+			if not drop then
+				table.insert(kept, line)
+			end
+			i += 1
+		end
+	end
+	return model.trim(table.concat(kept, "\n"))
+end
+
+local function put_section(existing: string, section: string, start_marker: string, end_marker: string): string
+	if string.find(existing, start_marker, 1, true) ~= nil then
+		return model.splice_section(existing, section, start_marker, end_marker)
+	end
+	local out = existing
+	if out ~= "" and string.sub(out, -1) ~= "\n" then
+		out = out .. "\n"
+	end
+	if out ~= "" and string.sub(out, -2) ~= "\n\n" then
+		out = out .. "\n"
+	end
+	return out .. section
+end
+
+-- One dispatch write: regenerate the managed body from the current ticket,
+-- keep text outside the markers, and leave only the active kind's
+-- instructions (hand-back for impl, draft for draft, research for research).
+-- Existing pre-managed files are migrated in place without losing notes.
+function model.dispatch_markdown(
+	existing: string?,
+	t: Ticket,
+	opts: { helper: string, store: string, projects: { string }? },
+	kind: string?
+): string
+	kind = kind or "impl"
+	local out: string
+	if existing == nil or model.trim(existing) == "" then
+		out = model.ticket_markdown(t) .. "\n"
+	elseif string.find(existing, model.BODY_START, 1, true) ~= nil then
+		out = model.splice_section(existing, model.ticket_markdown(t), model.BODY_START, model.BODY_END)
+	else
+		local legacy = model.splice_section(existing, "", model.DRAFT_START, model.DRAFT_END)
+		legacy = model.splice_section(legacy, "", model.RESEARCH_START, model.RESEARCH_END)
+		legacy = model.splice_section(legacy, "", model.HANDBACK_START, model.HANDBACK_END)
+		local notes = model.legacy_notes(legacy)
+		out = model.ticket_markdown(t) .. "\n"
+		if notes ~= "" then
+			out = out .. notes .. "\n"
+		end
+	end
+	out = model.splice_section(out, "", model.DRAFT_START, model.DRAFT_END)
+	out = model.splice_section(out, "", model.RESEARCH_START, model.RESEARCH_END)
+	out = model.splice_section(out, "", model.HANDBACK_START, model.HANDBACK_END)
+	if kind == "draft" then
+		out = put_section(out, model.draft_section(t, opts.helper, opts.store, opts.projects or {}), model.DRAFT_START, model.DRAFT_END)
+	elseif kind == "research" then
+		out = put_section(out, model.research_section(t, opts.helper, opts.store), model.RESEARCH_START, model.RESEARCH_END)
+	else
+		out = put_section(out, model.handback_section(t, opts.helper, opts.store), model.HANDBACK_START, model.HANDBACK_END)
+	end
+	return out
 end
 
 -- Clamp a deliberately simple, non-wrapping selection to a list length.

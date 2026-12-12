@@ -5,7 +5,7 @@
 --
 -- The board sits over one local tickets.jsonl (one JSON object per line),
 -- grouped by status with a detail card for the selected ticket. Read by
--- default; writes go to `<path>.tmp` then `mv -f`, never in place. Keys:
+-- default; the Python helper checks each changed row under flock. Keys:
 -- ↑↓/jk move, s cycle status, b block/unblock, n new, e edit title,
 -- Enter (or double-click) dispatch to a new agent tab, Ctrl+D done,
 -- r reload. While typing a title (`n`/`e`), Enter commits and Esc cancels.
@@ -19,16 +19,21 @@ type State = {
 	tickets: { model.Ticket },
 	error: string?,
 	selected: number, -- index into display order (grouped, see model.grouped)
-	mode: string?, -- "new" | "edit" while a title is being typed
+	mode: string?, -- "new" | "edit" | "draft-title" | "revise" while text is being typed
 	draft: string,
 	message: string?,
 	message_error: boolean,
 	saving: boolean,
-	dirty: boolean,
+	dispatching: boolean,
+	dirty: { [string]: model.Ticket },
+	versions: { [string]: string },
 	sig: string, -- signature of the file bytes `tickets` came from (auto-reload poll)
-	bad_sig: string?, -- signature that failed to decode; retried only on a new one
 	projects: { [string]: any }, -- slug -> projects.jsonl row (cwd/aliases/milestones)
 	detail_open: boolean, -- Space toggles the full-width detail overlay (layer)
+	view: string, -- "my" | "inbox" | "project" | "all"
+	project_filter: string?, -- slug while view == "project"; nil = every project
+	image_blobs: { [string]: string }, -- PNG digest -> blob id sent to this pane (content addressed)
+	image_missing: { [string]: boolean }, -- digest whose bounded read failed; retried on reload
 }
 
 function board.define(tern: any)
@@ -36,11 +41,37 @@ function board.define(tern: any)
 	local DEFAULT_PATH = tern.plugin.data .. "/tickets.jsonl"
 
 	local MAX_STORE_BYTES = 4 * 1024 * 1024
+	-- Visual proposals are copied into <store-dir>/visuals/<sha256>.png by
+	-- handback.py. The board only ever reads those bounded local copies.
+	local MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 	-- No stat/mtime in tern.fs: the auto-reload signature is length+hash of
 	-- the full bytes (native calls, exempt from the host Lua budget).
 	local function sig_of(raw: string): string
 		return #raw .. ":" .. tern.sha256(raw)
+	end
+
+	-- PNG references are bare 64-character lowercase SHA-256 digests: never
+	-- a path, so a ticket line cannot point the board outside visuals/.
+	local function valid_png_digest(value: any): boolean
+		return type(value) == "string" and #value == 64 and string.match(value, "^[0-9a-f]+$") ~= nil
+	end
+
+	-- inbox/draft work never enters implementation sideways: only `a` (which
+	-- applies the approved proposal) may leave a visual draft.
+	local function visual_gate(t: model.Ticket, act: string): string?
+		if t.visual ~= true then
+			return nil
+		end
+		if t.status == "inbox" or t.status == "draft" then
+			return "visual ticket: approve the draft with a first — " .. act .. " cannot bypass the approved proposal"
+		end
+		return nil
+	end
+
+	local function visuals_dir(store_path: string): string
+		local dir = string.match(store_path, "^(.*)/[^/]*$") or "."
+		return dir .. "/visuals"
 	end
 
 	local function read_raw(path: string): (string?, string?)
@@ -51,7 +82,7 @@ function board.define(tern: any)
 		return raw_or_err, nil
 	end
 
-	local function parse_tickets(raw: string): { model.Ticket }
+	local function parse_tickets(raw: string, versions: { [string]: string }?): { model.Ticket }
 		local tickets: { model.Ticket } = {}
 		for line in string.gmatch(raw, "[^\r\n]+") do
 			local text = model.trim(line)
@@ -59,18 +90,13 @@ function board.define(tern: any)
 				local good, decoded = pcall(tern.json.decode, text)
 				if good and type(decoded) == "table" then
 					table.insert(tickets, decoded)
+					if versions and decoded.id then
+						versions[decoded.id] = tern.sha256(text)
+					end
 				end
 			end
 		end
 		return tickets
-	end
-
-	local function read_tickets(path: string): ({ model.Ticket }, string?)
-		local raw, err = read_raw(path)
-		if raw == nil then
-			return {}, err
-		end
-		return parse_tickets(raw), nil
 	end
 
 	local function now_iso(): string
@@ -126,17 +152,6 @@ function board.define(tern: any)
 		return out
 	end
 
-	local function serialize(state: State): string
-		local lines: { string } = {}
-		for _, ticket in state.tickets do
-			table.insert(lines, tern.json.encode(ticket))
-		end
-		if #lines == 0 then
-			return ""
-		end
-		return table.concat(lines, "\n") .. "\n"
-	end
-
 	local function fail(state: State, cx: any, what: string)
 		state.message = what
 		state.message_error = true
@@ -144,51 +159,109 @@ function board.define(tern: any)
 		cx:render()
 	end
 
-	-- Atomic-enough save: write the tmp file, then rename over the real one.
-	-- One save at a time; changes made while saving mark `dirty` and are
-	-- saved again from the callback with the latest state.
-	local function persist(state: State, cx: any)
+	-- Queue by id: consecutive edits to one ticket coalesce, never replace
+	-- another ticket or a hand-back that landed since the last poll.
+	local function flush(state: State, cx: any)
 		if state.saving then
-			state.dirty = true
 			return
 		end
+		local id, ticket = next(state.dirty)
+		if not id then
+			return
+		end
+		local line = tern.json.encode(ticket)
+		local cmd = { "python3", tern.plugin.dir .. "/handback.py", "--store", state.path,
+			"board-save", state.versions[id] or "new" }
 		state.saving = true
-		local tmp = state.path .. ".tmp"
-		local text = serialize(state)
-		local pending_sig = sig_of(text)
-		local ok, err = pcall(tern.fs.write, tmp, text)
-		if not ok then
+		state.dirty[id] = nil
+		local ran, err = pcall(tern.process.run, cmd, { stdin = line, timeout_ms = 8000 }, function(res: any)
 			state.saving = false
-			fail(state, cx, "save failed: " .. tostring(err))
-			return
-		end
-		local ran, run_err = pcall(tern.process.run, { "mv", "-f", tmp, state.path }, { timeout_ms = 5000 }, function(res: any)
-			state.saving = false
-			if res.status ~= 0 then
-				fail(state, cx, "save failed (mv " .. res.status .. "): " .. model.trim(res.stderr))
+			if res.status == 0 then
+				state.versions[id] = tern.sha256(line)
 			else
-				-- Our own write: record its signature so the auto-reload
-				-- poll does not "rediscover" it as an external change.
-				state.sig = pending_sig
-				local again = state.dirty
-				state.dirty = false
-				if again then
-					persist(state, cx)
+				fail(state, cx, "save failed: " .. model.trim(res.stderr))
+				if res.status ~= 1 then
+					state.dirty[id] = ticket
+					return
 				end
 			end
+			state.sig = ""
+			flush(state, cx)
 			cx:render()
 		end)
 		if not ran then
 			state.saving = false
-			fail(state, cx, "save failed: " .. tostring(run_err))
+			state.dirty[id] = ticket
+			fail(state, cx, "save failed: " .. tostring(err))
 		end
 	end
 
-	-- Display order is grouped by status (see model.grouped); `selected` is
-	-- an index into it, and stays anchored to its ticket across status moves.
-	local function display_tickets(state: State): { model.Ticket }
-		return model.grouped(state.tickets)
+	local function persist(state: State, cx: any, ticket: model.Ticket)
+		if not ticket.id then
+			fail(state, cx, "cannot save a ticket without an id")
+			return
+		end
+		state.dirty[ticket.id] = ticket
+		flush(state, cx)
 	end
+
+	-- Views are filters over the same store, never separate lists: a ticket
+	-- moved in one view is the same ticket everywhere. `all` is the original
+	-- board, so the table behaviour stays available.
+	local VIEW_ORDER = { "my", "inbox", "project", "all" }
+	local VIEW_LABEL = { my = "My issues", inbox = "Inbox", project = "Projects", all = "All issues" }
+
+	local function matches_view(state: State, ticket: model.Ticket, view: string, project: string?): boolean
+		local status = ticket.status or ""
+		if view == "my" then
+			-- Active commitments: approved and in flight, not raw intake.
+			return status == "open" or status == "doing" or status == "review" or status == "blocked"
+		elseif view == "inbox" then
+			-- What needs a human: raw capture, agent proposal, agent
+			-- hand-back, or a blocker. The agent never accepts its own work.
+			return status == "inbox" or status == "draft" or status == "blocked" or status == "review"
+		elseif view == "project" then
+			if ticket.project == nil or ticket.project == "" then
+				return false
+			end
+			return project == nil or ticket.project == project
+		end
+		return true
+	end
+
+	local function project_slugs(state: State): { string }
+		local seen: { [string]: boolean } = {}
+		local out: { string } = {}
+		local function add(slug: any)
+			if type(slug) == "string" and slug ~= "" and not seen[slug] then
+				seen[slug] = true
+				table.insert(out, slug)
+			end
+		end
+		for slug in state.projects do
+			add(slug)
+		end
+		for _, ticket in state.tickets do
+			add(ticket.project)
+		end
+		table.sort(out)
+		return out
+	end
+
+	-- Display order is grouped by status (see model.grouped) after the
+	-- current view filter; `selected` indexes this list and stays anchored
+	-- to its ticket across status moves.
+	local function display_tickets(state: State): { model.Ticket }
+		local out: { model.Ticket } = {}
+		for _, ticket in state.tickets do
+			if matches_view(state, ticket, state.view, state.project_filter) then
+				table.insert(out, ticket)
+			end
+		end
+		return model.grouped(out)
+	end
+
+
 
 	local function row_id(ticket: model.Ticket, display_index: number): string
 		if ticket.id ~= nil and ticket.id ~= "" then
@@ -223,65 +296,89 @@ function board.define(tern: any)
 		return display[model.clamp_selected(state.selected, #display)]
 	end
 
-	-- Enter: write `<data>/<id>.md` (regenerating only the marked hand-back
-	-- section, so an agent's scope edits survive a re-dispatch), then ask
+	-- Keep the selected ticket if the new view still shows it, otherwise
+	-- land on the first row instead of pointing at a hidden index.
+	local function set_view(state: State, view: string, project: string?)
+		local current = selected_ticket(state)
+		state.view = view
+		state.project_filter = project
+		if current ~= nil then
+			state.selected = index_of_ticket(state, current) or 1
+		else
+			state.selected = 1
+		end
+	end
+
+	local function cycle_view(state: State, step: number)
+		local at = 1
+		for i, v in VIEW_ORDER do
+			if v == state.view then
+				at = i
+			end
+		end
+		local next_view = VIEW_ORDER[(at - 1 + step) % #VIEW_ORDER + 1]
+		set_view(state, next_view, if next_view == "project" then state.project_filter else nil)
+	end
+
+	local function cycle_project(state: State)
+		local slugs = project_slugs(state)
+		if #slugs == 0 then
+			state.message = "no projects registered or used by a ticket"
+			state.message_error = false
+			return
+		end
+		local at = nil
+		for i, slug in slugs do
+			if slug == state.project_filter then
+				at = i
+			end
+		end
+		local next_project: string? = if at == nil then slugs[1] elseif at == #slugs then nil else slugs[at + 1]
+		set_view(state, "project", next_project)
+	end
+
+	-- Enter: write `<data>/<id>.md` (regenerating the managed ticket body and
+	-- the active kind's instructions, so no stale draft/research command
+	-- survives a re-dispatch; text outside the markers is kept), then ask
 	-- the WINDOW half (via kv) to open `omp @<file>` in a new tab WITHOUT
 	-- focus (`layout:new_tab(..., {focus=false})` -- the host-side
 	-- `tern new tab` CLI always reveals, i.e. steals focus). The window
 	-- half writes the pane id back to kv; we poll for it here. Dispatching
-	-- starts (or resumes) work: any non-doing status becomes `doing` with
-	-- stale hand-back claims cleared (reverted on failure).
+	-- starts work only after the window reports a successful launch.
 	-- kind: "impl" (do the work, flips to doing) | "draft" (agent proposes
 	-- draft_* fields, status untouched) | "research" (approved tickets only,
 	-- records findings, status untouched).
 	local function dispatch(state: State, cx: any, ticket: model.Ticket, kind: string?)
 		kind = kind or "impl"
+		if state.dispatching then
+			fail(state, cx, "Waiting for the previous tab to open")
+			return
+		end
 		local dir = string.match(state.path, "^(.*)/[^/]*$") or "."
 		local md = dir .. "/" .. (ticket.id or "ticket") .. ".md"
 		local helper = (tern.plugin.dir or "") .. "/handback.py"
 		local write_ok, write_err = pcall(function()
+			local existing: string? = nil
 			if tern.fs.exists(md) then
-				local existing = tern.fs.read(md)
-				-- Kind-only sections save ~400 tokens per draft/research
-				-- dispatch: handback belongs to impl, draft/research carry
-				-- their own commands. Remove a stale handback block too.
-				local spliced = existing
-				if kind == "impl" then
-					spliced = model.splice_handback(existing, model.handback_section(ticket, helper, state.path))
-				else
-					spliced = model.splice_section(spliced, "", model.HANDBACK_START, model.HANDBACK_END)
-				end
-				if kind == "draft" then
-					spliced = model.splice_section(spliced, model.draft_section(ticket, helper, state.path, known_project_slugs(state)), model.DRAFT_START, model.DRAFT_END)
-				elseif kind == "research" then
-					spliced = model.splice_section(spliced, model.research_section(ticket, helper, state.path), model.RESEARCH_START, model.RESEARCH_END)
-				end
-				if spliced ~= existing then
-					tern.fs.write(md, spliced)
-				end
-			else
-				local generated = model.ticket_markdown(ticket, if kind == "impl" then { helper = helper, store = state.path } else nil)
-				if kind == "draft" then
-					generated = generated .. "\n" .. model.draft_section(ticket, helper, state.path, known_project_slugs(state))
-				elseif kind == "research" then
-					generated = generated .. "\n" .. model.research_section(ticket, helper, state.path)
-				end
-				tern.fs.write(md, generated)
+				existing = tern.fs.read(md)
+			end
+			local rendered = model.dispatch_markdown(existing, ticket, {
+				helper = helper,
+				store = state.path,
+				projects = known_project_slugs(state),
+			}, kind)
+			if rendered ~= existing then
+				tern.fs.write(md, rendered)
 			end
 		end)
 		if not write_ok then
 			fail(state, cx, "dispatch failed, cannot write " .. md .. ": " .. tostring(write_err))
 			return
 		end
-		local prev_status = ticket.status
-		if kind == "impl" and ticket.status ~= "doing" then
-			ticket.status = "doing"
-			model.clear_handback(ticket, false)
-			state.selected = index_of_ticket(state, ticket) or state.selected
-		end
+		state.dispatching = true
 		local agent = ticket.agent or "omp"
 		local project_row = state.projects[ticket.project or ticket.draft_project or ""]
-		local cwd = ticket.cwd or (project_row ~= nil and project_row.cwd) or dir
+		local cwd = ticket.cwd or (project_row ~= nil and project_row.cwd) or (ticket.resume and ticket.resume.cwd) or dir
 		state.message = "opening " .. agent .. " tab for " .. (ticket.id or "?") .. " (" .. kind .. ")…"
 		state.message_error = false
 		cx:render()
@@ -301,21 +398,24 @@ function board.define(tern: any)
 			end
 			local res = tern.kv.get("dispatch-result")
 			if type(res) == "table" and res.ticket == ticket.id and type(res.pane) == "number" then
+				state.dispatching = false
 				ticket.pane = res.pane
 				if kind == "impl" then
+					if ticket.status ~= "doing" then
+						ticket.status = "doing"
+						model.clear_handback(ticket, false)
+						state.selected = index_of_ticket(state, ticket) or state.selected
+					end
 					model.add_checkpoint(ticket, "dispatched", "you", now_iso(), { pane = res.pane, agent = agent })
 				end
 				state.message = "dispatched " .. (ticket.id or "?") .. " (" .. kind .. ") → agent pane " .. tostring(res.pane) .. " (tab opened without stealing focus)"
 				state.message_error = false
-				persist(state, cx)
+				persist(state, cx, ticket)
 				cx:render()
 				return
 			end
 			if tern.now() > deadline then
-				if kind == "impl" then
-					ticket.status = prev_status
-					state.selected = index_of_ticket(state, ticket) or state.selected
-				end
+				state.dispatching = false
 				fail(state, cx, "dispatch failed: agent tab did not open within 10s")
 				return
 			end
@@ -329,7 +429,9 @@ function board.define(tern: any)
 		local mode = state.mode
 		state.mode = nil
 		state.draft = ""
-		if title == "" then
+		-- An empty revision note clears a pending revision; other inline
+		-- edits ignore an empty value (nothing to save).
+		if title == "" and mode ~= "revise" then
 			return
 		end
 		if mode == "new" then
@@ -338,19 +440,33 @@ function board.define(tern: any)
 			ticket.created_at = now_iso()
 			model.add_checkpoint(ticket, "created", "you", ticket.created_at)
 			table.insert(state.tickets, ticket)
+			-- A raw capture is inbox work: show the queue it landed in instead
+			-- of leaving the selection on a hidden row in My issues.
+			state.view = "inbox"
+			state.project_filter = nil
 			state.selected = index_of_ticket(state, ticket) or state.selected
-			persist(state, cx)
+			persist(state, cx, ticket)
 		elseif mode == "edit" then
 			local ticket = selected_ticket(state)
 			if ticket ~= nil then
 				ticket.title = title
-				persist(state, cx)
+				persist(state, cx, ticket)
 			end
 		elseif mode == "draft-title" then
 			local ticket = selected_ticket(state)
 			if ticket ~= nil then
 				ticket.draft_title = title
-				persist(state, cx)
+				persist(state, cx, ticket)
+			end
+		elseif mode == "revise" then
+			local ticket = selected_ticket(state)
+			if ticket ~= nil and ticket.visual and ticket.status == "draft" then
+				ticket.revision_note = if title == "" then nil else title
+				state.message = if ticket.revision_note == nil
+					then "revision note cleared"
+					else "revision noted — press d to redraft; approval stays blocked until the fresh proposal lands"
+				state.message_error = false
+				persist(state, cx, ticket)
 			end
 		end
 	end
@@ -387,54 +503,61 @@ function board.define(tern: any)
 	-- No status column: the section heading already encodes it, and at
 	-- narrow widths the badge only evicts Pri/Project (column-budget audit).
 	local function table_row(ticket: model.Ticket, display_index: number, flags: ColFlags): any
+		-- Title first: the T-id is a stable key, not the name you read.
 		local cells: { any } = {
-			{ { t = ticket.id or "?", s = "muted" } },
 			{ { t = ticket.title or "(untitled)", s = "" } },
-			{ { t = ticket.priority or "", s = "mono muted" } },
 		}
 		if flags.project then
 			table.insert(cells, { { t = ticket.project or "", s = "muted" } })
 		end
+		table.insert(cells, { { t = ticket.priority or "", s = "mono muted" } })
 		if flags.milestone then
 			table.insert(cells, { { t = ticket.milestone or "", s = "mono muted" } })
 		end
 		if flags.notes then
 			local notes: { string } = {}
+			if ticket.visual then
+				table.insert(notes, if ticket.revision_note ~= nil and ticket.revision_note ~= "" then "visual · revise" else "visual")
+			end
 			if ticket.issue ~= nil then
 				table.insert(notes, "#" .. tostring(ticket.issue))
 			end
 			if ticket.tab ~= nil then
 				table.insert(notes, "tab " .. tostring(ticket.tab))
 			end
-			if ticket.pane ~= nil then
+			if ticket.resume and ticket.resume.session then
+				local source = if string.sub(ticket.resume.session, 1, 4) == "ses_" then "OpenCode" else "OMP"
+				table.insert(notes, source .. " · g")
+			elseif ticket.pane ~= nil then
 				table.insert(notes, "pane " .. tostring(ticket.pane))
 			end
 			table.insert(cells, { { t = table.concat(notes, " · "), s = "muted" } })
 		end
+		table.insert(cells, { { t = ticket.id or "?", s = "mono muted" } })
 		return {
 			id = row_id(ticket, display_index),
 			cells = cells,
 			-- Full title as the row tooltip: narrow truncation is lossy.
 			title = ticket.title,
-			menu = { "dispatch", "cycle-status", "block", "draft", "approve", "research", "edit", "done" },
+			menu = { "dispatch", "cycle-status", "block", "draft", "visual-draft", "approve", "research", "edit", "done" },
 		}
 	end
 
 	local function table_cols(flags: ColFlags, with_heads: boolean): { any }
 		local cols: { any } = {
-			{ id = "ticket", head = "Ticket", mono = true, priority = 2 },
 			{ id = "title", head = "Title", grow = 1, truncate = "end", priority = 3 },
-			{ id = "pri", head = "Pri", mono = true, priority = 2 },
 		}
 		if flags.project then
 			table.insert(cols, { id = "project", head = "Project", priority = 1 })
 		end
+		table.insert(cols, { id = "pri", head = "Pri", mono = true, priority = 2 })
 		if flags.milestone then
 			table.insert(cols, { id = "milestone", head = "Milestone", mono = true, priority = 0 })
 		end
 		if flags.notes then
 			table.insert(cols, { id = "notes", head = "Links", priority = 0 })
 		end
+		table.insert(cols, { id = "ticket", head = "ID", mono = true, priority = 0 })
 		if not with_heads then
 			-- Header row exists only when some column has a non-empty head;
 			-- groups after the first go headless to save vertical space.
@@ -496,9 +619,13 @@ function board.define(tern: any)
 		return ui.node("kv", { key = "stats", items = items, layout = "inline" })
 	end
 
+	-- Assigned below, after the safe path resolver; detail_parts only needs
+	-- the function value at render time.
+	local image_node: (State, any, any, string, string) -> any
+
 	-- Split out so the narrow-mode overlay reuses the same body instead of
 	-- nesting a card inside the overlay card.
-	local function detail_parts(state: State, tiny: boolean): ({ any }, model.Ticket?)
+	local function detail_parts(state: State, tiny: boolean, cx: any): ({ any }, model.Ticket?)
 		local ticket = selected_ticket(state)
 		if ticket == nil then
 			return { ui.text({ { t = "No ticket selected.", s = "muted" } }) }, nil
@@ -555,20 +682,65 @@ function board.define(tern: any)
 			add(kv_row("Researched", ticket.researched_at))
 			add(kv_row("Sources", if ticket.sources ~= nil and #ticket.sources > 0 then #ticket.sources .. " recorded" else nil))
 		end
-		add(kv_row("Agent done", ticket.hb_done))
-		add(kv_row("Checks", if ticket.hb_checks ~= nil then #ticket.hb_checks .. " recorded" else nil))
 		add(kv_row("Agent blocked", if ticket.status == "blocked" then ticket.hb_why else nil))
 		add(kv_row("Hand-back", ticket.hb_at))
-		add(kv_row("Dispatch file", (ticket.id or "ticket") .. ".md"))
-		add(kv_row("Press s", "→ " .. model.next_status(ticket.status)))
+		local status_row: { any } = {
+			ui.badge(status, status_tone(status)),
+			ui.text({ { t = ticket.priority or "", s = "mono muted" } }),
+			ui.text({ { t = ticket.project or "", s = "muted" } }),
+		}
+		if ticket.visual then
+			table.insert(status_row, ui.badge("visual", "info"))
+			if ticket.revision_note ~= nil and ticket.revision_note ~= "" then
+				table.insert(status_row, ui.badge("revise", "warning"))
+			end
+		end
 		local body: { any } = {
-			ui.row({
-				ui.badge(status, status_tone(status)),
-				ui.text({ { t = ticket.priority or "", s = "mono muted" } }),
-				ui.text({ { t = ticket.project or "", s = "muted" } }),
-			}, { gap = "sm", align = "center" }),
+			ui.row(status_row, { gap = "sm", align = "center" }),
 			ui.text({ { t = ticket.title or "(untitled)", s = "strong" } }),
 		}
+		if ticket.resume then
+			table.insert(body, ui.text({ { t = "Last  ", s = "muted" }, { t = ticket.resume.last, s = "" } }))
+			table.insert(body, ui.text({ { t = "Next  ", s = "strong" }, { t = ticket.resume.next, s = "" } }))
+			if ticket.resume.session then
+				table.insert(body, ui.button("Resume conversation", { size = "sm", keys = { "g" }, actions = { click = "resume" } }))
+			end
+		end
+		-- Canonical content is the ticket's prior knowledge: read it here,
+		-- not by leaving the board for the generated Markdown file.
+		local function section_block(label: string, value: string?)
+			if value ~= nil and value ~= "" then
+				table.insert(body, ui.rule({ { t = label, s = "muted" } }))
+				table.insert(body, ui.text({ { t = value, s = "" } }))
+			end
+		end
+		section_block("Problem", ticket.description)
+		section_block("Scope", ticket.scope)
+		if ticket.acceptance ~= nil and #ticket.acceptance > 0 then
+			table.insert(body, ui.rule({ { t = "Acceptance", s = "muted" } }))
+			for _, item in ticket.acceptance do
+				table.insert(body, ui.text({ { t = "☐ ", s = "muted" }, { t = item, s = "" } }))
+			end
+		end
+		if ticket.steps ~= nil and #ticket.steps > 0 then
+			table.insert(body, ui.rule({ { t = "Steps", s = "muted" } }))
+			for i, step in ticket.steps do
+				table.insert(body, ui.text({ { t = i .. ". ", s = "muted" }, { t = step, s = "" } }))
+			end
+		end
+		if ticket.research ~= nil and ticket.research ~= "" then
+			section_block("Research", ticket.research)
+			for _, source in ticket.sources or {} do
+				table.insert(body, ui.text({ { t = "↳ ", s = "muted" }, { t = source, s = "muted" } }))
+			end
+		end
+		if ticket.hb_done ~= nil then
+			table.insert(body, ui.rule({ { t = "Agent hand-back · claim, not accepted", s = "warning" } }))
+			table.insert(body, ui.text({ { t = ticket.hb_done, s = "" } }))
+			for _, check in ticket.hb_checks or {} do
+				table.insert(body, ui.text({ { t = "✓ ", s = "success" }, { t = check, s = "muted" } }))
+			end
+		end
 		if #rows > 0 then
 			table.insert(body, ui.kv(rows))
 		end
@@ -592,35 +764,94 @@ function board.define(tern: any)
 				table.insert(body, ui.text({ { t = "? ", s = "warning" }, { t = question, s = "warning" } }))
 			end
 		end
+		-- Visual tickets: the pictures are the proposal. Only the selected
+		-- ticket renders here, so a long board never loads every screenshot.
+		if ticket.visual then
+			local heading = if status == "draft"
+				then "Visual · proposal not applied (a approves)"
+				elseif status == "review" then "Visual · before / proposal / after"
+				else "Visual plan"
+			table.insert(body, ui.rule({ { t = heading, s = "muted" } }))
+			if ticket.revision_note ~= nil and ticket.revision_note ~= "" then
+				table.insert(body, ui.text({
+					{ t = "Revision requested  ", s = "warning" },
+					{ t = ticket.revision_note, s = "warning" },
+				}))
+				table.insert(body, ui.text({
+					{ t = "d redrafts with this note; a stays blocked until a fresh draft clears it.", s = "muted" },
+				}))
+			end
+			local function picture(label: string, digest: any)
+				local node = image_node(state, cx, digest, label .. " — " .. (ticket.id or "ticket"), label)
+				if node ~= nil then
+					table.insert(body, ui.text({ { t = label, s = "muted" } }))
+					table.insert(body, node)
+				end
+			end
+			picture("Before", ticket.before_png)
+			picture("Proposal", ticket.proposal_png)
+			if status == "review" then
+				if ticket.after_png == nil or ticket.after_png == "" then
+					table.insert(body, ui.text({
+						{ t = "After image missing — the review hand-back must copy one with --after.", s = "warning" },
+					}))
+				else
+					picture("After", ticket.after_png)
+				end
+			end
+			if status == "draft" and not valid_png_digest(ticket.proposal_png) then
+				table.insert(body, ui.text({
+					{ t = "No proposal image recorded — approval stays blocked until a draft hand-back copies one.", s = "warning" },
+				}))
+			end
+			if ticket.preserve ~= nil and ticket.preserve ~= "" then
+				table.insert(body, ui.text({ { t = "Preserve", s = "strong" }, { t = "  " .. ticket.preserve, s = "" } }))
+			end
+		end
 		table.insert(body, ui.rule({ { t = "Actions", s = "muted" } }))
-		-- One wrapping row (CSS flex-wrap via role): fixed rows clip at
-		-- narrow pane widths; buttons keep their keycaps at every width.
-		table.insert(
-			body,
-			ui.node("row", { role = "tb.actions", gap = "sm" }, {
-				ui.button("Dispatch", { variant = "primary", size = "sm", keys = { "↵" }, actions = { click = "dispatch" } }),
-				ui.button("Status", { size = "sm", keys = { "s" }, actions = { click = "cycle" } }),
-				ui.button("Block", { size = "sm", keys = { "b" }, actions = { click = "block" } }),
-				ui.button("Draft", { size = "sm", keys = { "d" }, actions = { click = "draft" } }),
-				ui.button("Approve", { size = "sm", keys = { "a" }, actions = { click = "approve" } }),
-				ui.button("Research", { size = "sm", keys = { "⇧R" }, actions = { click = "research" } }),
-				ui.button("Edit", { size = "sm", keys = { "e" }, actions = { click = "edit" } }),
-				ui.button("Confirm", { size = "sm", keys = { "c" }, actions = { click = "confirm" } }),
-				ui.button("Done", { size = "sm", keys = { "⌃d" }, actions = { click = "done" } }),
-			})
-		)
+		-- Only actions that can do something in this state: a wall of
+		-- no-op buttons reads as noise. One wrapping row (CSS flex-wrap
+		-- via role) so fixed rows never clip at narrow pane widths.
+		local actions: { any } = {}
+		local function action(label: string, act: string, variant: string?)
+			table.insert(actions, ui.button(label, { variant = variant, size = "sm", actions = { click = act } }))
+		end
+		action("Dispatch", "dispatch", "primary")
+		action("Status", "cycle")
+		action("Block", "block")
+		if status == "inbox" or status == "draft" then
+			action("Draft", "draft")
+			action("Visual draft", "visual-draft")
+		end
+		if status == "draft" then
+			if ticket.visual then
+				action(if ticket.revision_note ~= nil and ticket.revision_note ~= "" then "Edit revision" else "Revise", "revise")
+			end
+			action("Approve", "approve")
+			action("Confirm", "confirm")
+		end
+		if status == "open" then
+			action("Research", "research")
+		end
+		action("Edit", "edit")
+		action("Done", "done")
+		table.insert(body, ui.node("row", { role = "tb.actions", gap = "sm" }, actions))
 		return body, ticket
 	end
 
-	local function detail_card(state: State, tiny: boolean): any
-		local body, ticket = detail_parts(state, tiny)
+	local function detail_card(state: State, tiny: boolean, cx: any): any
+		local body, ticket = detail_parts(state, tiny, cx)
 		if ticket == nil then
 			return ui.card({ { t = "Ticket Board", s = "strong" } }, body, { icon = "list" })
+		end
+		local meta: { any } = { { t = capitalize(ticket.status or "open"), s = "muted" } }
+		if ticket.visual then
+			table.insert(meta, { t = " · visual", s = "muted" })
 		end
 		return ui.card(
 			{ { t = ticket.id or "?", s = "mono strong" } },
 			body,
-			{ icon = "list", meta = { { t = capitalize(ticket.status or "open"), s = "muted" } } }
+			{ icon = "list", meta = meta }
 		)
 	end
 
@@ -633,13 +864,16 @@ function board.define(tern: any)
 		local selected_id = row_id(display[sel], sel)
 		local flags: ColFlags = { project = false, milestone = false, notes = false }
 		for _, ticket in state.tickets do
+			if ticket.visual then
+				flags.notes = true
+			end
 			if ticket.project ~= nil and ticket.project ~= "" then
 				flags.project = true
 			end
 			if ticket.milestone ~= nil and ticket.milestone ~= "" then
 				flags.milestone = true
 			end
-			if ticket.issue ~= nil or ticket.tab ~= nil or ticket.pane ~= nil then
+			if ticket.issue ~= nil or ticket.tab ~= nil or ticket.pane ~= nil or (ticket.resume and ticket.resume.session) then
 				flags.notes = true
 			end
 		end
@@ -682,7 +916,59 @@ function board.define(tern: any)
 	-- wide window would never trigger them.
 	local NARROW_COLS = 84
 
-	local function view(state: State, cols: number): any
+	local function count_view(state: State, view: string): number
+		local n = 0
+		for _, ticket in state.tickets do
+			if matches_view(state, ticket, view, state.project_filter) then
+				n += 1
+			end
+		end
+		return n
+	end
+
+	local function project_name(state: State, slug: string): string
+		local row = state.projects[slug]
+		if type(row) == "table" and type(row.name) == "string" and row.name ~= "" then
+			return row.name
+		end
+		return slug
+	end
+
+	-- The in-panel navigation rail. Tern's own sidebar is chrome and cannot
+	-- host a plugin, so the Linear hierarchy lives inside the block: the
+	-- same filtered store, never a second list. In a split the rail lists
+	-- every project; in a stacked narrow pane it shrinks to one row.
+	local function nav_view(state: State, rail: boolean): any
+		local buttons: { any } = {}
+		local function nav_button(label: string, act: string, active: boolean, keys: { string }?)
+			table.insert(buttons, ui.button(label, {
+				size = "sm",
+				on = active,
+				variant = if active then "primary" else "quiet",
+				keys = keys,
+				actions = { click = act },
+			}))
+		end
+		nav_button("My issues " .. tostring(count_view(state, "my")), "view-my", state.view == "my")
+		nav_button("Inbox " .. tostring(count_view(state, "inbox")), "view-inbox", state.view == "inbox")
+		if rail then
+			nav_button("All issues " .. tostring(#state.tickets), "view-all", state.view == "all")
+			table.insert(buttons, ui.rule({ { t = "Projects", s = "muted" } }))
+			nav_button("All projects", "view-project", state.view == "project" and state.project_filter == nil)
+			for _, slug in project_slugs(state) do
+				nav_button(project_name(state, slug), "project:" .. slug, state.view == "project" and state.project_filter == slug)
+			end
+		else
+			nav_button("Projects · " .. (state.project_filter or "All"), "view-project", state.view == "project", { "p" })
+			nav_button("All issues", "view-all", state.view == "all")
+		end
+		if rail then
+			return ui.col(buttons, { gap = "sm", key = "nav" })
+		end
+		return ui.node("row", { role = "tb.nav", gap = "sm" }, buttons)
+	end
+
+	local function view(state: State, cols: number, cx: any): any
 		local narrow = cols < NARROW_COLS
 		local tiny = cols < 56
 		local head_spans: { any } = {}
@@ -702,39 +988,58 @@ function board.define(tern: any)
 			ui.row(head_right, { gap = "md", align = "center" }),
 		}, { gap = "md", align = "center", justify = "between" })
 
+		-- Split panes get the Linear reading order: rail, working list,
+		-- issue. A stacked narrow pane keeps a compact wrapping nav row.
 		local body: { any } = { head }
 		if state.error ~= nil then
 			table.insert(body, ui.text({ { t = state.error, s = "error" } }))
 		else
 			-- Tiles need ~150px each (7 groups): >=110 cols tiles, 84-109
 			-- kv-inline (wraps between pairs only), <84 hand-spanned line.
-			if cols >= 110 then
-				table.insert(body, stats_row(state))
-			elseif narrow then
-				table.insert(body, stats_line(state))
-			else
-				table.insert(body, stats_inline(state))
-			end
+			local stats_node = if cols >= 110
+				then stats_row(state)
+				elseif narrow then stats_line(state)
+				else stats_inline(state)
 			if narrow then
+				table.insert(body, nav_view(state, false))
+				table.insert(body, stats_node)
 				-- Same keyed path as wide (main.split.stack.groups) so list
 				-- view state survives threshold crossings.
-				table.insert(body, ui.col({ ui.col({ groups_view(state, cols), detail_card(state, tiny) }, { gap = "md", key = "stack" }) }, { key = "split" }))
+				table.insert(body, ui.col({ ui.col({ groups_view(state, cols), detail_card(state, tiny, cx) }, { gap = "md", key = "stack" }) }, { key = "split" }))
 			else
 				table.insert(
 					body,
-					ui.el("div", { class = "tb-split", key = "split" }, {
-						ui.el("div", { class = "tb-list", key = "stack" }, { groups_view(state, cols) }),
-						ui.el("div", { class = "tb-detail" }, { detail_card(state, tiny) }),
+					ui.el("div", { class = "tb-workspace", key = "workspace" }, {
+						ui.el("div", { class = "tb-rail", key = "rail" }, { nav_view(state, true) }),
+						ui.el("div", { class = "tb-main", key = "main" }, {
+							stats_node,
+							ui.el("div", { class = "tb-split", key = "split" }, {
+								ui.el("div", { class = "tb-list", key = "stack" }, { groups_view(state, cols) }),
+								ui.el("div", { class = "tb-detail" }, { detail_card(state, tiny, cx) }),
+							}),
+						}),
 					})
 				)
 			end
 		end
 
 		local dock_lines: { any } = {}
+		if narrow and state.mode == nil then
+			-- The full card lives below the list in a split. Keep the next
+			-- action in view even when the list is taller than the pane.
+			local ticket = selected_ticket(state)
+			if ticket and ticket.resume then
+				table.insert(dock_lines, ui.text({
+					{ t = (ticket.id or "?") .. "  Next  ", s = "strong" },
+					{ t = ticket.resume.next, s = "" },
+				}))
+			end
+		end
 		if state.mode ~= nil then
 			local label = if state.mode == "new"
 				then "New ticket"
 				elseif state.mode == "draft-title" then "Draft title"
+				elseif state.mode == "revise" then "Revision note (d redrafts)"
 				else "Edit title"
 			table.insert(dock_lines, ui.text({
 				{ t = label .. ": ", s = "strong" },
@@ -747,11 +1052,11 @@ function board.define(tern: any)
 		end
 		-- Graded dock hints by pane width (scheduler pattern): keys keep
 		-- working at every tier; only the teaching text shrinks.
-		local hint = "↑↓/jk move · s status · b blocked · n new · d draft · a approve · c confirm · ⇧R research · e edit · ↵ dispatch · ⌃d done · r reload"
+		local hint = "↑↓/jk move · v view · p project · g resume · o agent · s status · b block · n new · d draft · a approve · c confirm · ⇧R research · e edit · ↵ dispatch · ⌃d done · r reload"
 		if tiny then
-			hint = "n new · d draft · a approve · ↵ dispatch · s status"
+			hint = "g resume · n new · v view · ↵ dispatch · s status"
 		elseif narrow then
-			hint = "↑↓/jk · s status · b block · n/d/a/c · ⇧R research · e edit · ↵ dispatch · ⌃d done · r reload"
+			hint = "↑↓/jk · Space details · v view · g resume · n new · s status · ↵ dispatch"
 		end
 		table.insert(
 			dock_lines,
@@ -769,7 +1074,7 @@ function board.define(tern: any)
 		}
 		if state.detail_open then
 			local ticket = selected_ticket(state)
-			local parts, _ = detail_parts(state, tiny)
+			local parts, _ = detail_parts(state, tiny, cx)
 			result.layer = ui.col({
 				ui.node("overlay", {
 					head = { { t = (ticket ~= nil and ticket.id) or "?", s = "mono strong" } },
@@ -835,10 +1140,33 @@ function board.define(tern: any)
 			state.message = nil
 			return true
 		end
+		if act == "view-my" or act == "view-inbox" or act == "view-project" or act == "view-all" then
+			set_view(state, string.sub(act, 6), if act == "view-project" then state.project_filter else nil)
+			return true
+		end
+		if act == "project-next" then
+			cycle_project(state)
+			return true
+		end
+		if string.sub(act, 1, 8) == "project:" then
+			set_view(state, "project", string.sub(act, 9))
+			return true
+		end
 		if ticket == nil then
 			return false
 		end
-		if act == "dispatch" then
+		if act == "resume" then
+			if ticket.resume and ticket.resume.session then
+				tern.kv.set("resume-intent", ticket.resume)
+			else
+				fail(state, cx, "No saved conversation for " .. (ticket.id or "?"))
+			end
+		elseif act == "agent" then
+			ticket.agent = if ticket.agent == "opencode" then "omp" else "opencode"
+			state.message = (ticket.id or "?") .. " dispatch: " .. ticket.agent
+			state.message_error = false
+			persist(state, cx, ticket)
+		elseif act == "dispatch" then
 			-- Approval gate: unapproved work never reaches an agent.
 			if ticket.status == "inbox" or ticket.status == "draft" then
 				state.message = (ticket.id or "?") .. " is not approved — draft it (d), approve with a, or cycle s to open raw"
@@ -852,6 +1180,31 @@ function board.define(tern: any)
 				dispatch(state, cx, ticket, "draft")
 			else
 				state.message = "draft only from inbox (found " .. (ticket.status or "?") .. ")"
+				state.message_error = false
+				cx:render()
+			end
+		elseif act == "visual-draft" then
+			-- Same drafting path as `d`, with the visual contract switched on
+			-- before the prompt file is written (model reads ticket.visual).
+			if ticket.status == "inbox" or ticket.status == "draft" then
+				if state.dispatching then
+					fail(state, cx, "Waiting for the previous tab to open")
+				else
+					ticket.visual = true
+					dispatch(state, cx, ticket, "draft")
+				end
+			else
+				state.message = "visual draft only from inbox (found " .. (ticket.status or "?") .. ")"
+				state.message_error = false
+				cx:render()
+			end
+		elseif act == "revise" then
+			if ticket.visual and ticket.status == "draft" then
+				state.mode = "revise"
+				state.draft = ticket.revision_note or ""
+				state.message = nil
+			else
+				state.message = "revise applies to a visual draft"
 				state.message_error = false
 				cx:render()
 			end
@@ -883,11 +1236,27 @@ function board.define(tern: any)
 				state.message = "project guess confirmed — `a` will apply it"
 			end
 			state.message_error = false
-			persist(state, cx)
+			persist(state, cx, ticket)
 		elseif act == "approve" then
 			if ticket.status ~= "draft" then
 				state.message = "nothing to approve — draft first with d"
 				state.message_error = false
+				cx:render()
+			elseif ticket.visual and ticket.revision_note ~= nil and ticket.revision_note ~= "" then
+				state.message = "revision pending — press d to redraft; approval is blocked until the fresh proposal lands"
+				state.message_error = true
+				cx:render()
+			elseif ticket.visual and not valid_png_digest(ticket.before_png) then
+				state.message = "visual draft has no before image — capture one with d (approval blocked)"
+				state.message_error = true
+				cx:render()
+			elseif ticket.visual and not valid_png_digest(ticket.proposal_png) then
+				state.message = "visual draft has no proposal image — re-draft with d (approval blocked)"
+				state.message_error = true
+				cx:render()
+			elseif ticket.visual and (ticket.preserve == nil or model.trim(ticket.preserve) == "") then
+				state.message = "visual draft has no preserve text — say what must stay with d (approval blocked)"
+				state.message_error = true
 				cx:render()
 			else
 				local base = tern.sha256(ticket.raw or ticket.title or "")
@@ -937,13 +1306,24 @@ function board.define(tern: any)
 					ticket.status = "open"
 					ticket.approved_at = now_iso()
 					model.add_checkpoint(ticket, "approved", "you", ticket.approved_at)
+					if state.view == "inbox" then
+						state.view = "my"
+						state.project_filter = nil
+					end
 					state.selected = index_of_ticket(state, ticket) or state.selected
 					state.message = (ticket.id or "?") .. " approved → open"
 					state.message_error = false
-					persist(state, cx)
+					persist(state, cx, ticket)
 				end
 			end
 		elseif act == "cycle" or act == "cycle-status" then
+			local gated = visual_gate(ticket, "s")
+			if gated ~= nil then
+				state.message = gated
+				state.message_error = false
+				cx:render()
+				return true
+			end
 			if ticket.status == "draft" then
 				state.message = "draft: approve with a first (s cannot leave draft)"
 				state.message_error = false
@@ -958,10 +1338,23 @@ function board.define(tern: any)
 			if ticket.status == "done" and old_status ~= "done" then
 				model.add_checkpoint(ticket, "completed", "you", now_iso())
 			end
+			-- Opening inbox work moves it to the active queue; keep the same
+			-- ticket selected instead of letting the filter hide it.
+			if state.view == "inbox" and (ticket.status == "open" or ticket.status == "doing") then
+				state.view = "my"
+				state.project_filter = nil
+			end
 			state.selected = index_of_ticket(state, ticket) or state.selected
-			persist(state, cx)
+			persist(state, cx, ticket)
 		elseif act == "block" then
 			-- draft -> blocked -> s -> open would bypass the approval gate.
+			local gated = visual_gate(ticket, "b")
+			if gated ~= nil then
+				state.message = gated
+				state.message_error = false
+				cx:render()
+				return true
+			end
 			if ticket.status == "draft" then
 				state.message = "draft: approve (a) or decline first; b cannot bypass approval"
 				state.message_error = false
@@ -971,7 +1364,7 @@ function board.define(tern: any)
 			model.toggle_blocked(ticket)
 			model.clear_handback(ticket, ticket.status == "review")
 			state.selected = index_of_ticket(state, ticket) or state.selected
-			persist(state, cx)
+			persist(state, cx, ticket)
 		elseif act == "edit" then
 			-- On a draft, `e` edits the proposal itself (draft_title), not the
 			-- canonical title: editing the canonical one would leave a stale
@@ -985,22 +1378,32 @@ function board.define(tern: any)
 			end
 			state.message = nil
 		elseif act == "done" then
+			local gated = visual_gate(ticket, "done")
+			if gated ~= nil then
+				state.message = gated
+				state.message_error = false
+				cx:render()
+				return true
+			end
 			model.mark_done(ticket)
 			model.clear_handback(ticket, true) -- provenance survives done; hb_why goes
 			model.add_checkpoint(ticket, "completed", "you", now_iso())
 			state.selected = index_of_ticket(state, ticket) or state.selected
-			persist(state, cx)
+			persist(state, cx, ticket)
 		else
 			return false
 		end
 		return true
 	end
 
+	-- Assigned with the image cache helpers below; called by reload.
+	local prune_image_cache: (State) -> ()
+
 	-- Re-read the store when its bytes changed (agent hand-back, editor,
 	-- another board). Selection is preserved by ticket id; while the human
 	-- is typing a draft or a save is in flight the poll defers instead.
 	local function reload_from_disk(state: State, force: boolean): boolean
-		if state.saving then
+		if state.saving or state.dispatching or next(state.dirty) ~= nil then
 			return false
 		end
 		local raw, err = read_raw(state.path)
@@ -1019,18 +1422,111 @@ function board.define(tern: any)
 		if current ~= nil then
 			selected_id = row_id(current, state.selected)
 		end
-		state.tickets = parse_tickets(raw)
-		state.error = nil
-		state.sig = sig
-		state.projects = load_projects(projects_path(state.path))
+			state.versions = {}
+			state.tickets = parse_tickets(raw, state.versions)
+			state.error = nil
+			state.sig = sig
+			state.projects = load_projects(projects_path(state.path))
+			prune_image_cache(state)
 		if selected_id ~= nil then
 			local idx = index_of_row(state, selected_id)
-			if idx ~= nil then
-				state.selected = idx
+			state.selected = idx or 1
+		end
+		state.selected = model.clamp_selected(state.selected, #display_tickets(state))
+		-- A fresh hand-back that clears the last pending revision note also
+		-- clears the gate message it produced; leaving it would claim
+		-- approval is blocked after the board has already unblocked it.
+		if state.message ~= nil and string.find(state.message, "revision pending", 1, true) ~= nil then
+			local pending = false
+			for _, ticket in state.tickets do
+				if ticket.revision_note ~= nil and ticket.revision_note ~= "" then
+					pending = true
+					break
+				end
+			end
+			if not pending then
+				state.message = nil
 			end
 		end
-		state.selected = model.clamp_selected(state.selected, #state.tickets)
 		return true
+	end
+
+	-- Blob ids are per-pane and content addressed by digest, so a digest is
+	-- read and sent once. A reload retries missing files (the hand-back may
+	-- have just copied one in) and drops blobs no ticket references.
+	local function referenced_digests(state: State): { [string]: boolean }
+		local used: { [string]: boolean } = {}
+		for _, ticket in state.tickets do
+			for _, digest in { ticket.before_png, ticket.proposal_png, ticket.after_png } do
+				if valid_png_digest(digest) then
+					used[digest :: string] = true
+				end
+			end
+		end
+		return used
+	end
+
+	prune_image_cache = function(state: State)
+		local used = referenced_digests(state)
+		for digest in state.image_blobs do
+			if not used[digest] then
+				state.image_blobs[digest] = nil
+			end
+		end
+		state.image_missing = {}
+	end
+
+	-- One resolver for model and board: model.visual_path owns the
+	-- store-relative path once it is available; until then the same safe
+	-- <store-dir>/visuals/<digest>.png shape (digest already validated).
+	local function png_path(state: State, digest: any): string?
+		if not valid_png_digest(digest) then
+			return nil
+		end
+		if type(model.visual_path) == "function" then
+			local path = model.visual_path(state.path, digest)
+			if type(path) == "string" and path ~= "" then
+				return path
+			end
+			return nil
+		end
+		return visuals_dir(state.path) .. "/" .. digest .. ".png"
+	end
+
+	-- Selected ticket only (detail_parts): list rows never load pictures.
+	image_node = function(state: State, cx: any, digest: any, alt: string, label: string): any
+		if digest == nil or digest == "" then
+			return nil
+		end
+		if not valid_png_digest(digest) then
+			return ui.text({ { t = label .. " image missing (invalid reference)", s = "warning" } })
+		end
+		local blob = state.image_blobs[digest]
+		if blob == nil then
+			if state.image_missing[digest] then
+				return ui.text({ { t = label .. " image missing", s = "warning" } })
+			end
+			if cx == nil or type(cx.blob) ~= "function" then
+				return ui.text({ { t = label .. " image unavailable here", s = "muted" } })
+			end
+			local path = png_path(state, digest)
+			if path == nil then
+				return ui.text({ { t = label .. " image missing", s = "warning" } })
+			end
+			local read_ok, bytes = pcall(tern.fs.read, path, MAX_IMAGE_BYTES)
+			if not read_ok or type(bytes) ~= "string" or bytes == "" then
+				state.image_missing[digest] = true
+				return ui.text({ { t = label .. " image missing", s = "warning" } })
+			end
+			local sent, id = pcall(cx.blob, cx, bytes, "image/png")
+			if not sent or type(id) ~= "string" then
+				state.image_missing[digest] = true
+				return ui.text({ { t = label .. " image missing", s = "warning" } })
+			end
+			state.image_blobs[digest] = id
+			blob = id
+		end
+		return ui.node("image", { blob = blob, alt = alt, max = { h = "10lines" } })
 	end
 
 	-- Self-rescheduling 250ms poll (tsk's StoreWatch shape). Stops when
@@ -1082,17 +1578,21 @@ function board.define(tern: any)
 			state.detail_open = not state.detail_open
 			return true
 		end
-		local sel = model.clamp_selected(state.selected, #state.tickets)
+		local sel = model.clamp_selected(state.selected, #display_tickets(state))
 		if k.name == "down" or k.name == "j" then
-			state.selected = model.clamp_selected(sel + 1, #state.tickets)
+			state.selected = model.clamp_selected(sel + 1, #display_tickets(state))
 			return true
 		end
 		if k.name == "up" or k.name == "k" then
-			state.selected = model.clamp_selected(sel - 1, #state.tickets)
+			state.selected = model.clamp_selected(sel - 1, #display_tickets(state))
 			return true
 		end
 		if k.name == "r" and not k.shift then
-			reload_from_disk(state, true)
+			if next(state.dirty) then
+				flush(state, cx)
+			else
+				reload_from_disk(state, true)
+			end
 			return true
 		end
 		local ticket = selected_ticket(state)
@@ -1100,10 +1600,22 @@ function board.define(tern: any)
 		if k.name == "n" then
 			return perform(state, cx, "new", ticket)
 		end
+		if k.name == "v" then
+			cycle_view(state, 1)
+			return true
+		end
+		if k.name == "p" then
+			cycle_project(state)
+			return true
+		end
 		if ticket == nil then
 			return false
 		end
-		if k.name == "d" then
+		if k.name == "g" then
+			return perform(state, cx, "resume", ticket)
+		elseif k.name == "o" then
+			return perform(state, cx, "agent", ticket)
+		elseif k.name == "d" then
 			return perform(state, cx, "draft", ticket)
 		elseif k.name == "a" then
 			return perform(state, cx, "approve", ticket)
@@ -1131,8 +1643,9 @@ function board.define(tern: any)
 			local raw, err = read_raw(path)
 			local tickets: { model.Ticket } = {}
 			local sig = ""
+			local versions = {}
 			if raw ~= nil then
-				tickets = parse_tickets(raw)
+				tickets = parse_tickets(raw, versions)
 				sig = sig_of(raw)
 			end
 			local selected = 1
@@ -1147,16 +1660,23 @@ function board.define(tern: any)
 				draft = "",
 				message_error = false,
 				saving = false,
-				dirty = false,
+				dispatching = false,
+				dirty = {},
+				versions = versions,
 				sig = sig,
 				projects = load_projects(projects_path(path)),
 				detail_open = false,
+				view = "my", -- always land on the working queue; v reaches the others
+				project_filter = nil,
+				image_blobs = {},
+				image_missing = {},
 			}
+			state.selected = model.clamp_selected(selected, #display_tickets(state))
 			start_auto_reload(state, cx)
 			return state
 		end,
 		view = function(state: State, cx: any)
-			return view(state, (cx ~= nil and cx.cols) or 120)
+			return view(state, (cx ~= nil and cx.cols) or 120, cx)
 		end,
 		title = function(state: State)
 			if state.error ~= nil then
@@ -1193,6 +1713,8 @@ function board.define(tern: any)
 			end
 		end,
 		save = function(state: State)
+			-- View is intentionally not restored: an old saved "all" kept
+			-- reopening the board on the legacy table.
 			return { selected = state.selected }
 		end,
 	})

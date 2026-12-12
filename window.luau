@@ -3,7 +3,7 @@
 -- its own tab ("open", the keybinds) and a vertical split on the right of
 -- the current tab ("open-right", the widget-bar Tickets button -- the
 -- everyday glance-beside-work path). Both dedupe: an existing board pane
--- is focused/moved instead of piling up copies.
+-- is focused, promoted or moved instead of piling up copies.
 local function find_board_pane(cx: WindowCx): PaneInfo?
 	for _, pane in cx.session:panes() do
 		if pane.block == "ticket-board.board" and pane.pane ~= nil then
@@ -18,11 +18,7 @@ local function find_board_pane(cx: WindowCx): PaneInfo?
 	return nil
 end
 
-local function focus_existing_board(cx: WindowCx): boolean
-	local pane = find_board_pane(cx)
-	if pane == nil then
-		return false
-	end
+local function focus_pane(cx: WindowCx, pane: PaneInfo)
 	if pane.parked then
 		-- Parked panes have no tab/session to switch to; unpark deals it
 		-- into the current tab (ai-limits' ordering: unpark, then focus).
@@ -39,6 +35,57 @@ local function focus_existing_board(cx: WindowCx): boolean
 		end
 	end
 	cx.layout:focus(pane.pane)
+end
+
+-- A tab by id, as cx.session:tabs() lists it.
+local function tab_info(cx: WindowCx, tabid: number?): TabInfo?
+	if tabid == nil then
+		return nil
+	end
+	for _, tab in cx.session:tabs() do
+		if tab.id == tabid then
+			return tab
+		end
+	end
+	return nil
+end
+
+-- The own-tab path: one focused board tab, never a copy. A board sharing a
+-- split is promoted to its own tab (same pane, same state, the neighbours
+-- stay put); a single-board tab is just revealed. A parked board is dealt
+-- back in and then promoted. A failed move leaves the board where it is.
+local function open_board_tab(cx: WindowCx): boolean
+	local existing = find_board_pane(cx)
+	if existing ~= nil then
+		local pane = existing.pane
+		if existing.parked then
+			local ok, err = cx.layout:unpark(pane, { focus = false })
+			if not ok then
+				cx:toast("error", "Ticket Board", err or "Could not unpark the board")
+				return false
+			end
+			local tab, move_err = cx.layout:move_to_new_tab(pane, nil, { focus = true })
+			if tab == nil then
+				cx:toast("error", "Ticket Board", move_err or "Could not give the board its own tab")
+				return false
+			end
+			return true
+		end
+		local tab = tab_info(cx, existing.tab or cx.session:tab_of(pane))
+		if tab ~= nil and tab.panes > 1 then
+			local moved, err = cx.layout:move_to_new_tab(pane, nil, { focus = true })
+			if moved ~= nil then
+				return true
+			end
+			cx:toast("error", "Ticket Board", err or "Could not give the board its own tab")
+		end
+		focus_pane(cx, existing)
+		return true
+	end
+	if cx:new_block("ticket-board.board", nil, "tab") == nil then
+		cx:toast("error", "Ticket Board", "Ticket Board is not loaded on this host")
+		return false
+	end
 	return true
 end
 
@@ -73,14 +120,7 @@ tern.command({
 	title = "Open Ticket Board",
 	icon = "list",
 	run = function(cx)
-		if not focus_existing_board(cx) then
-			-- new_block returns nil (no toast of its own) when no Ready
-			-- plugin on this host defines the kind; say so instead of
-			-- looking like the command did nothing.
-			if cx:new_block("ticket-board.board", nil, "tab") == nil then
-				cx:toast("error", "Ticket Board", "Ticket Board is not loaded on this host")
-			end
-		end
+		open_board_tab(cx)
 	end,
 })
 
@@ -109,8 +149,8 @@ tern.command({
 -- still fires in the tr layout where Ctrl+Alt+O types a Level3 char.
 -- (Alt+Shift+T is eaten by the OS layout switch; Ctrl+Alt+B sits next to
 -- the browser chords Ctrl+Shift+B / Ctrl+Alt+Shift+B.)
-tern.bind("ctrl+alt+o", "plugin.ticket-board.open-right")
-tern.bind("ctrl+alt+key_o", "plugin.ticket-board.open-right")
+tern.bind("ctrl+alt+o", "plugin.ticket-board.open")
+tern.bind("ctrl+alt+key_o", "plugin.ticket-board.open")
 
 -- Dispatch bridge: the host board cannot open a tab without focus (that
 -- is a window-only capability, and the `tern new tab` CLI always reveals).
@@ -165,9 +205,42 @@ local function launch_agent(cx: WindowCx, intent: any): number?
 	return pane
 end
 
+-- Navigation only: no prompt, dispatch, approval or status transition.
+local function resume_conversation(cx: WindowCx, note: any)
+	local id = note.session
+	local command
+	if type(id) == "string" and string.match(id, "^ses_[%w_%-]+$") then
+		command = "opencode --session " .. shell_quote(id)
+	elseif type(id) == "string" and #id == 36 and string.match(id, "^%x+%-%x+%-%x+%-%x+%-%x+$") then
+		command = "omp --resume " .. shell_quote(id)
+	else
+		cx:toast("error", "Ticket Board", "Invalid conversation id")
+		return
+	end
+	local key = "resume-pane:" .. id
+	local previous = tern.kv.get(key) or note.pane
+	for _, pane in cx.session:panes() do
+		if pane.pane == previous and pane.exited == nil then
+			focus_pane(cx, pane)
+			return
+		end
+	end
+	local opened = cx.layout:new_tab({ command = command, cwd = note.cwd }, { focus = true })
+	if opened then
+		tern.kv.set(key, opened)
+	else
+		cx:toast("error", "Ticket Board", "Could not reopen conversation")
+	end
+end
+
 local function poll_dispatch(): ()
 	tern.timer(1000, function(cx)
 		if cx ~= nil then
+			local note = tern.kv.get("resume-intent")
+			if type(note) == "table" then
+				tern.kv.set("resume-intent", nil)
+				resume_conversation(cx, note)
+			end
 			local intent = tern.kv.get("dispatch-intent")
 			if type(intent) == "table" and type(intent.md) == "string" and not intent.claimed then
 				intent.claimed = true
@@ -189,7 +262,7 @@ poll_dispatch()
 -- the widget is the user's choice (palette › Edit widgets…), the plugin
 -- only offers it. Clicking opens the board as a vertical split on the
 -- right inside the current tab (the everyday glance path); the keybinds
--- above keep the own-tab/focus behaviour.
+-- above give the board its own tab instead.
 tern.chrome.widget("open", {
 	name = "Ticket Board",
 	description = "Open the ticket board on the right of this tab",

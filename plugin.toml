@@ -1,7 +1,7 @@
 schema = 1
 id = "ticket-board"
 name = "Ticket Board"
-version = "0.4.0"
+version = "0.5.0"
 description = "A ticket board block over one local tickets.jsonl: status flow, new/edit, dispatch to an agent tab."
 icon = "list"
 host = "host.luau"
