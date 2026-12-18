@@ -2,7 +2,7 @@
 
 Bu dosya, Linear/tsk araştırması ve 30 subagent'lık incelemeden **geçerli ve istendiği
 doğrulanan** bulguları toplar. Compact sonrası devam için tek referans budur.
-Durum: 0.4.0, `luau tests/run.luau` 128 PASS, `python3 tests/handback_test.py` 37 PASS.
+Durum: 0.5.0, `luau tests/run.luau` 147 PASS, `python3 tests/handback_test.py` 53 PASS.
 
 ## 1. Kaynaklar ve erişim
 
@@ -84,8 +84,6 @@ Parakeet kullanma. GPU yok → yerel GPU amortisi yok; gerekçe gizlilik/offline
 ## 8. Bilinen sınırlar
 
 - kv'de compare-and-swap yok: çok pencereli dispatch yarışı best-effort (`claimed`).
-- Board `persist` (tmp + `mv`) ile `handback.py` (flock + `os.replace`) aynı dosyaya yazar;
-  eşzamanlılıkta son yazan kazanır (lost update). Tam çözüm: board'un da aynı `.lock`
-  üzerinde read-modify-write yapması.
+- Aynı bilet çakışırsa yerel düzenleme `conflict-*.jsonl` dosyasında kalır. Otomatik birleştirilmez.
 - `agent_finished/agent_state` yalnız pencere yarısında; host bitişi `pane_exited` + poll ile görür.
 - `@container` Tern CSS motorunda desteklenmez; genişlik kararı `cx.cols` ile verilir.

@@ -20,6 +20,8 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import shutil
 import stat
 import struct
 import sys
@@ -624,6 +626,334 @@ def cmd_research(args):
     return code
 
 
+KNOWN_STATUSES = {"inbox", "draft", "open", "doing", "blocked", "review", "done"}
+_OPENCODE_RE = re.compile(r"^ses_[A-Za-z0-9_-]+$")
+_OMP_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _valid_session_id(val):
+    return isinstance(val, str) and bool(_OPENCODE_RE.match(val) or _OMP_UUID_RE.match(val))
+
+
+def _load_projects_map(store):
+    proj_path = os.path.join(os.path.dirname(os.path.abspath(store)), "projects.jsonl")
+    projects = {}
+    if not os.path.exists(proj_path):
+        return projects
+    try:
+        with open(proj_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if isinstance(obj, dict) and isinstance(obj.get("slug"), str):
+                    projects[obj["slug"]] = obj
+    except (OSError, ValueError):
+        pass
+    return projects
+
+
+def diagnose_store(store):
+    """Fail-closed store inspection (T-015). Pure read-only; returns (diagnostics, safe_repairs)."""
+    diagnostics = []
+    repairs = []
+
+    def add(severity, code, ticket_id, message):
+        diagnostics.append({
+            "severity": severity,
+            "code": code,
+            "ticket": ticket_id,
+            "message": message,
+        })
+
+    if not os.path.exists(store):
+        add("error", "missing-store", None, f"Store file does not exist: {store}")
+        return diagnostics, repairs
+
+    store_dir = os.path.dirname(os.path.abspath(store))
+    projects = _load_projects_map(store)
+
+    # Check unresolved conflict-*.jsonl files beside store
+    try:
+        for name in sorted(os.listdir(store_dir)):
+            if name.startswith("conflict-") and name.endswith(".jsonl"):
+                add("warning", "conflict-file", None, f"Unresolved conflict file beside store: {name}")
+    except OSError:
+        pass
+
+    try:
+        raw_lines = read_lines(store)
+    except OSError as exc:
+        add("error", "unreadable-store", None, f"Cannot read store: {exc}")
+        return diagnostics, repairs
+
+    seen_ids = set()
+    for lineno, raw in enumerate(raw_lines, start=1):
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError as exc:
+            add("error", "invalid-json", None, f"Line {lineno} is not valid JSON: {exc}")
+            continue
+        if not isinstance(obj, dict):
+            add("error", "invalid-row", None, f"Line {lineno} is not a JSON object")
+            continue
+
+        tid = obj.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            add("error", "missing-id", None, f"Line {lineno} is missing a ticket id")
+            tid = None
+        else:
+            if tid in seen_ids:
+                add("error", "duplicate-id", tid, f"{tid} appears more than once in tickets.jsonl")
+            seen_ids.add(tid)
+
+        status = obj.get("status")
+        if status not in KNOWN_STATUSES:
+            add("error", "invalid-status", tid, f"Unknown status: {status!r}")
+
+        # JSONL vs sibling <id>.md drift
+        if tid:
+            md_path = os.path.join(store_dir, f"{tid}.md")
+            if os.path.exists(md_path):
+                try:
+                    md_text = open(md_path, "r", encoding="utf-8").read()
+                except OSError:
+                    md_text = ""
+                m_status = re.search(r"^- Status:\s*(\S+)", md_text, re.MULTILINE)
+                if m_status and m_status.group(1) != status:
+                    add(
+                        "warning",
+                        "md-status-drift",
+                        tid,
+                        f"{tid}.md says status {m_status.group(1)!r} while tickets.jsonl says {status!r}",
+                    )
+                m_title = re.search(r"^#\s+" + re.escape(tid) + r":\s*(.+)$", md_text, re.MULTILINE)
+                if m_title and obj.get("title") and m_title.group(1).strip() != str(obj.get("title")).strip():
+                    add("info", "md-title-drift", tid, f"{tid}.md heading differs from tickets.jsonl title")
+
+        # Duplicate checkpoints and invalid transitions
+        cps = obj.get("checkpoints")
+        if isinstance(cps, list) and cps:
+            dupes = 0
+            has_completed = False
+            prev_sig = None
+            for cp in cps:
+                if not isinstance(cp, dict):
+                    continue
+                if cp.get("kind") == "completed":
+                    has_completed = True
+                detail = cp.get("detail") if isinstance(cp.get("detail"), dict) else {}
+                has_detail = bool(detail)
+                sig = None if has_detail else (cp.get("kind"), cp.get("by"))
+                if prev_sig is not None and sig is not None and sig == prev_sig:
+                    dupes += 1
+                prev_sig = sig
+            if dupes > 0:
+                add("warning", "duplicate-checkpoints", tid, f"{dupes} duplicate detail-less checkpoint(s)")
+                if tid:
+                    repairs.append({
+                        "ticket": tid,
+                        "action": "dedupe-checkpoints",
+                        "description": f"Remove {dupes} consecutive detail-less duplicate checkpoint(s) on {tid}",
+                    })
+            if has_completed and status in ("inbox", "draft"):
+                add("error", "invalid-transition", tid, f"Status is {status!r} but history contains a completed checkpoint")
+
+        if status == "inbox" and isinstance(obj.get("draft_confirmed"), list) and obj.get("draft_confirmed"):
+            add("warning", "orphan-draft-confirmed", tid, "Inbox ticket carries stale draft_confirmed metadata")
+            if tid:
+                repairs.append({
+                    "ticket": tid,
+                    "action": "clear-orphan-draft-confirmed",
+                    "description": f"Remove stale draft_confirmed from inbox ticket {tid}",
+                })
+
+        if not obj.get("created_at"):
+            add("info", "missing-created-at", tid, "Missing created_at timestamp")
+            earliest = None
+            if isinstance(cps, list):
+                for cp in cps:
+                    if isinstance(cp, dict) and isinstance(cp.get("at"), str) and cp["at"]:
+                        earliest = cp["at"]
+                        break
+            if tid and earliest:
+                repairs.append({
+                    "ticket": tid,
+                    "action": "backfill-created-at",
+                    "value": earliest,
+                    "description": f"Backfill created_at={earliest} from earliest checkpoint on {tid}",
+                })
+
+        if status == "doing":
+            pane = obj.get("pane") or ((obj.get("resume") or {}).get("pane") if isinstance(obj.get("resume"), dict) else None)
+            if pane is None:
+                add("warning", "stale-doing", tid, "In doing with no linked agent pane")
+
+        if status in ("open", "doing"):
+            if not (isinstance(obj.get("scope"), str) and obj.get("scope").strip()):
+                add("info", "empty-scope", tid, "Active ticket has empty scope")
+            if not (isinstance(obj.get("acceptance"), list) and len(obj.get("acceptance")) > 0):
+                add("info", "empty-acceptance", tid, "Active ticket has empty acceptance criteria")
+
+        proj = obj.get("project")
+        if proj and projects and proj not in projects:
+            add("warning", "unknown-project", tid, f"Project {proj!r} is not registered in projects.jsonl")
+
+        # Dead cwd / malformed session link checks
+        cwd = obj.get("cwd")
+        if isinstance(cwd, str) and cwd.strip() and not os.path.isdir(os.path.expanduser(cwd)):
+            add("warning", "dead-cwd", tid, f"Ticket cwd does not exist: {cwd}")
+
+        resume = obj.get("resume")
+        if isinstance(resume, dict):
+            sid = resume.get("session")
+            if sid is not None and not _valid_session_id(sid):
+                add("warning", "invalid-session", tid, f"Malformed saved session id: {sid!r}")
+            rcwd = resume.get("cwd")
+            if isinstance(rcwd, str) and rcwd.strip() and not os.path.isdir(os.path.expanduser(rcwd)):
+                add("warning", "dead-session-cwd", tid, f"Saved session cwd does not exist: {rcwd}")
+
+        if status == "done":
+            has_evidence = bool(obj.get("hb_done")) or bool(obj.get("hb_checks")) or bool(obj.get("resolution"))
+            if not has_evidence:
+                add("info", "done-without-evidence", tid, "Done ticket has no recorded evidence or resolution")
+
+    sev_rank = {"error": 0, "warning": 1, "info": 2}
+    diagnostics.sort(key=lambda d: (sev_rank.get(d["severity"], 9), d["ticket"] or "", d["code"]))
+    return diagnostics, repairs
+
+
+def _apply_safe_repairs(store, repairs):
+    """Apply only deterministic metadata repairs under flock with a backup first.
+    NEVER mutates human `status`."""
+    if not repairs:
+        return None, 0
+    by_ticket = {}
+    for rep in repairs:
+        by_ticket.setdefault(rep["ticket"], []).append(rep)
+
+    lock = acquire_lock(store)
+    if lock is None:
+        raise OSError("could not acquire store lock")
+    try:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = os.path.join(
+            os.path.dirname(os.path.abspath(store)),
+            f"tickets.backup-{ts}.jsonl",
+        )
+        shutil.copy2(store, backup_path)
+        lines = read_lines(store)
+        out_lines = []
+        changed = 0
+        for raw in lines:
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                out_lines.append(raw)
+                continue
+            tid = obj.get("id") if isinstance(obj, dict) else None
+            actions = by_ticket.get(tid)
+            if not actions:
+                out_lines.append(raw)
+                continue
+            orig_status = obj.get("status")
+            row_changed = False
+            for act in actions:
+                kind = act["action"]
+                if kind == "dedupe-checkpoints" and isinstance(obj.get("checkpoints"), list):
+                    deduped = []
+                    prev_sig = None
+                    for cp in obj["checkpoints"]:
+                        if not isinstance(cp, dict):
+                            deduped.append(cp)
+                            continue
+                        detail = cp.get("detail") if isinstance(cp.get("detail"), dict) else {}
+                        has_detail = bool(detail)
+                        sig = None if has_detail else (cp.get("kind"), cp.get("by"))
+                        if prev_sig is not None and sig is not None and sig == prev_sig:
+                            row_changed = True
+                            continue
+                        prev_sig = sig
+                        deduped.append(cp)
+                    for idx, cp in enumerate(deduped, start=1):
+                        if isinstance(cp, dict):
+                            cp["seq"] = idx
+                    obj["checkpoints"] = deduped
+                elif kind == "clear-orphan-draft-confirmed" and obj.get("status") == "inbox":
+                    if "draft_confirmed" in obj:
+                        obj.pop("draft_confirmed", None)
+                        row_changed = True
+                elif kind == "backfill-created-at" and not obj.get("created_at"):
+                    obj["created_at"] = act["value"]
+                    row_changed = True
+            # Fail-closed invariant: repair NEVER rewrites human status.
+            assert obj.get("status") == orig_status, "doctor repair must never change human status"
+            if row_changed:
+                changed += 1
+                out_lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            else:
+                out_lines.append(raw)
+        write_atomically(store, out_lines)
+        return backup_path, changed
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        os.close(lock)
+
+
+def cmd_doctor(args):
+    diagnostics, repairs = diagnose_store(args.store)
+    if args.confirm and not args.repair:
+        err("--confirm requires --repair")
+        return 2
+
+    if args.repair:
+        if args.dry_run or not args.confirm:
+            if args.json:
+                print(json.dumps({"dry_run": True, "diagnostics": diagnostics, "repairs": repairs}, indent=2))
+            else:
+                if not repairs:
+                    print("doctor: no safe automated repairs needed.")
+                else:
+                    print(f"doctor: {len(repairs)} safe repair(s) previewed (human status untouched):")
+                    for rep in repairs:
+                        print(f"  - [{rep['ticket']}] {rep['description']}")
+                    print("Re-run with --repair --confirm to create a backup and apply.")
+            return 1 if (diagnostics or repairs) else 0
+        try:
+            backup_path, changed = _apply_safe_repairs(args.store, repairs)
+        except OSError as exc:
+            err(f"repair failed: {exc}")
+            return 3
+        after_diags, _ = diagnose_store(args.store)
+        if args.json:
+            print(json.dumps({
+                "repaired_rows": changed,
+                "backup": backup_path,
+                "remaining_diagnostics": after_diags,
+            }, indent=2))
+        else:
+            if backup_path:
+                print(f"doctor: backup saved to {backup_path}")
+            print(f"doctor: repaired {changed} row(s); {len(after_diags)} diagnostic(s) remain.")
+        return 0 if not after_diags else 1
+
+    if args.json:
+        print(json.dumps({"diagnostics": diagnostics, "repairs": repairs}, indent=2))
+    else:
+        if not diagnostics:
+            print("doctor: OK (0 diagnostics)")
+        else:
+            for d in diagnostics:
+                tid = d["ticket"] or "store"
+                print(f"[{d['severity'].upper()}] {tid} ({d['code']}): {d['message']}")
+    return 0 if not diagnostics else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="handback", description="tern-ticket agent hand-back")
     parser.add_argument("--store", default=os.environ.get("TERN_TICKET_STORE") or default_store(),
@@ -672,6 +1002,12 @@ def main(argv=None):
     p_research.add_argument("--summary", default="")
     p_research.add_argument("--source", action="append", default=[])
 
+    p_doctor = sub.add_parser("doctor", help="fail-closed integrity check (read-only unless --repair --confirm)")
+    p_doctor.add_argument("--json", action="store_true", help="emit JSON diagnostics")
+    p_doctor.add_argument("--repair", action="store_true", help="preview or apply safe metadata repairs (never rewrites status)")
+    p_doctor.add_argument("--dry-run", action="store_true", help="preview repairs without modifying the store")
+    p_doctor.add_argument("--confirm", action="store_true", help="apply safe repairs after writing a timestamped backup")
+
     args = parser.parse_args(argv)
     # argparse exits 2 on its own usage errors, matching the contract.
     if args.cmd == "board-save":
@@ -684,6 +1020,8 @@ def main(argv=None):
         return cmd_draft(args)
     if args.cmd == "research":
         return cmd_research(args)
+    if args.cmd == "doctor":
+        return cmd_doctor(args)
     return cmd_status(args)
 
 

@@ -205,37 +205,135 @@ local function launch_agent(cx: WindowCx, intent: any): number?
 	return pane
 end
 
+-- Publish live pane and agent telemetry to kv so the host-side board can
+-- distinguish running/waiting agents from stale `doing` tickets and dead panes.
+local last_live_sig = ""
+local function publish_live_panes(cx: WindowCx)
+	local snapshot: { [string]: any } = {}
+	local sig_parts: { string } = {}
+	local ok_panes, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_panes and type(panes) == "table" then
+		for _, pane in panes do
+			if type(pane) == "table" and pane.pane ~= nil then
+				local k = tostring(pane.pane)
+				local alive = pane.exited == nil
+				snapshot[k] = {
+					alive = alive,
+					exited = pane.exited,
+					state = if alive then "idle" else "exited",
+					title = pane.title,
+					cwd = pane.cwd,
+					program = pane.program,
+					busy = pane.busy,
+				}
+			end
+		end
+	end
+	local ok_agents, agents = pcall(function()
+		if cx.agents ~= nil and cx.agents.list ~= nil then
+			return cx.agents:list()
+		end
+		return nil
+	end)
+	if ok_agents and type(agents) == "table" then
+		for _, ag in agents do
+			if type(ag) == "table" and ag.pane ~= nil then
+				local k = tostring(ag.pane)
+				local entry = snapshot[k] or {}
+				entry.alive = ag.alive ~= false and ag.state ~= "exited"
+				entry.state = ag.state or entry.state or "idle"
+				entry.last_message = ag.last_message
+				entry.delivery_error = ag.delivery_error
+				entry.title = ag.title or entry.title
+				entry.cwd = ag.cwd or entry.cwd
+				snapshot[k] = entry
+			end
+		end
+	end
+	local keys: { string } = {}
+	for k in snapshot do
+		table.insert(keys, k)
+	end
+	table.sort(keys)
+	for _, k in keys do
+		local e = snapshot[k]
+		table.insert(sig_parts, k .. ":" .. tostring(e.alive) .. ":" .. tostring(e.state) .. ":" .. tostring(e.busy) .. ":" .. tostring(e.last_message or ""))
+	end
+	local sig = table.concat(sig_parts, "|")
+	if sig ~= last_live_sig then
+		last_live_sig = sig
+		tern.kv.set("live-panes", snapshot)
+	end
+end
+
 -- Navigation only: no prompt, dispatch, approval or status transition.
+-- Preflights the session id and pane liveness, focuses a live pane, or
+-- reopens a dead pane once and reports the outcome back via kv.
 local function resume_conversation(cx: WindowCx, note: any)
 	local id = note.session
+	local ticket_id = note.ticket
 	local command
+	local source = "conversation"
 	if type(id) == "string" and string.match(id, "^ses_[%w_%-]+$") then
 		command = "opencode --session " .. shell_quote(id)
+		source = "OpenCode"
 	elseif type(id) == "string" and #id == 36 and string.match(id, "^%x+%-%x+%-%x+%-%x+%-%x+$") then
 		command = "omp --resume " .. shell_quote(id)
+		source = "OMP"
 	else
 		cx:toast("error", "Ticket Board", "Invalid conversation id")
+		tern.kv.set("resume-result", { ticket = ticket_id, ok = false, error = "Invalid conversation id" })
 		return
 	end
 	local key = "resume-pane:" .. id
 	local previous = tern.kv.get(key) or note.pane
+	local had_dead_pane = false
 	for _, pane in cx.session:panes() do
-		if pane.pane == previous and pane.exited == nil then
-			focus_pane(cx, pane)
-			return
+		if pane.pane == previous then
+			if pane.exited == nil then
+				focus_pane(cx, pane)
+				tern.kv.set("resume-result", {
+					ticket = ticket_id,
+					ok = true,
+					mode = "focused",
+					pane = pane.pane,
+					source = source,
+				})
+				return
+			else
+				had_dead_pane = true
+			end
 		end
+	end
+	if previous ~= nil then
+		had_dead_pane = true
 	end
 	local opened = cx.layout:new_tab({ command = command, cwd = note.cwd }, { focus = true })
 	if opened then
 		tern.kv.set(key, opened)
+		tern.kv.set("resume-result", {
+			ticket = ticket_id,
+			ok = true,
+			mode = if had_dead_pane then "recreated" else "reopened",
+			pane = opened,
+			source = source,
+		})
 	else
 		cx:toast("error", "Ticket Board", "Could not reopen conversation")
+		tern.kv.set("resume-result", {
+			ticket = ticket_id,
+			ok = false,
+			error = "Could not reopen " .. source .. " conversation",
+		})
 	end
 end
 
 local function poll_dispatch(): ()
 	tern.timer(1000, function(cx)
 		if cx ~= nil then
+			publish_live_panes(cx)
 			local note = tern.kv.get("resume-intent")
 			if type(note) == "table" then
 				tern.kv.set("resume-intent", nil)
@@ -245,9 +343,12 @@ local function poll_dispatch(): ()
 			if type(intent) == "table" and type(intent.md) == "string" and not intent.claimed then
 				intent.claimed = true
 				tern.kv.set("dispatch-intent", intent)
-				local pane = launch_agent(cx, intent)
-				if pane ~= nil then
-					tern.kv.set("dispatch-result", { ticket = intent.ticket, pane = pane })
+				local ok, pane_or_err = pcall(launch_agent, cx, intent)
+				if ok and pane_or_err ~= nil then
+					tern.kv.set("dispatch-result", { ticket = intent.ticket, pane = pane_or_err })
+				else
+					local msg = if not ok then tostring(pane_or_err) else ("Could not start " .. tostring(intent.agent or "omp") .. " tab")
+					tern.kv.set("dispatch-result", { ticket = intent.ticket, error = msg })
 				end
 				tern.kv.set("dispatch-intent", nil)
 			end

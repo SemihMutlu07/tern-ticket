@@ -466,6 +466,112 @@ def main():
         eq(run(vstore, "status", "V-6", "review", "--done", "x", "--check", "y",
                "--after", after)[0], 2, "--after refused on non-visual ticket")
 
+    # ── T-015: Fail-closed ticket integrity doctor ─────────────────────────
+    with tempfile.TemporaryDirectory() as dtmp:
+        # 1. Valid store produces zero diagnostics (exit 0)
+        clean_store = os.path.join(dtmp, "clean.jsonl")
+        with open(clean_store, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": "T-100",
+                "title": "Healthy ticket",
+                "status": "open",
+                "scope": "Clear scope",
+                "acceptance": ["Works"],
+                "created_at": "2026-12-12T00:00:00Z",
+                "checkpoints": [{"seq": 1, "kind": "created", "by": "you", "at": "2026-12-12T00:00:00Z"}],
+            }) + "\n")
+        code, out, _ = run(clean_store, "doctor", "--json")
+        eq(code, 0, "doctor exits 0 on valid store")
+        data = json.loads(out)
+        eq(len(data["diagnostics"]), 0, "valid store produces zero diagnostics")
+
+        # 2. Drift fixture covering every 2026-12-12 recovery issue
+        drift_dir = os.path.join(dtmp, "drift")
+        os.makedirs(drift_dir)
+        drift_store = os.path.join(drift_dir, "tickets.jsonl")
+        with open(os.path.join(drift_dir, "conflict-123.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        with open(os.path.join(drift_dir, "T-002.md"), "w", encoding="utf-8") as fh:
+            fh.write("# T-002: Old title\n- Status: review\n")
+        rows = [
+            {
+                "id": "T-002",
+                "title": "New title",
+                "status": "blocked",
+                "scope": "",
+                "acceptance": [],
+            },
+            {
+                "id": "T-005",
+                "title": "Inbox with dupe checkpoints",
+                "status": "inbox",
+                "draft_confirmed": ["project"],
+                "checkpoints": [
+                    {"seq": 1, "kind": "completed", "by": "you", "at": "2026-12-11T23:12:27Z"},
+                    {"seq": 2, "kind": "completed", "by": "you", "at": "2026-12-11T23:12:28Z"},
+                    {"seq": 3, "kind": "completed", "by": "you", "at": "2026-12-11T23:12:29Z"},
+                ],
+            },
+            {
+                "id": "T-006",
+                "title": "Stale doing with dead session cwd",
+                "status": "doing",
+                "resume": {"last": "x", "next": "y", "session": "bad-session", "cwd": "/nonexistent/path/xyz"},
+            },
+            {
+                "id": "T-007",
+                "title": "Done without evidence",
+                "status": "done",
+                "created_at": "2026-12-12T00:00:00Z",
+            },
+        ]
+        with open(drift_store, "w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+
+        code, out, _ = run(drift_store, "doctor", "--json")
+        eq(code, 1, "doctor exits 1 when issues exist")
+        codes = {d["code"] for d in json.loads(out)["diagnostics"]}
+        for expected in (
+            "conflict-file",
+            "md-status-drift",
+            "md-title-drift",
+            "duplicate-checkpoints",
+            "invalid-transition",
+            "orphan-draft-confirmed",
+            "missing-created-at",
+            "stale-doing",
+            "empty-scope",
+            "empty-acceptance",
+            "invalid-session",
+            "dead-session-cwd",
+            "done-without-evidence",
+        ):
+            eq(expected in codes, True, f"doctor detects {expected}")
+
+        # 3. --repair without --confirm previews only and touches nothing
+        before_bytes = open(drift_store, "rb").read()
+        code, out, _ = run(drift_store, "doctor", "--repair", "--dry-run", "--json")
+        eq(code, 1, "doctor repair dry-run exits 1 with pending repairs")
+        eq(open(drift_store, "rb").read(), before_bytes, "dry-run leaves store untouched")
+        eq(len(json.loads(out)["repairs"]) > 0, True, "dry-run previews safe repairs")
+
+        # --confirm without --repair is a usage error (exit 2)
+        eq(run(drift_store, "doctor", "--confirm")[0], 2, "--confirm without --repair exits 2")
+
+        # 4. --repair --confirm creates a backup, fixes metadata, and NEVER rewrites status
+        code, out, _ = run(drift_store, "doctor", "--repair", "--confirm", "--json")
+        rep = json.loads(out)
+        eq(os.path.exists(rep["backup"]), True, "repair creates timestamped backup")
+        eq(open(rep["backup"], "rb").read(), before_bytes, "backup matches pre-repair bytes")
+        t5 = load(drift_store, "T-005")
+        eq(t5["status"], "inbox", "repair NEVER silently rewrites human status")
+        eq(len(t5["checkpoints"]), 1, "repair deduplicates consecutive detail-less checkpoints")
+        eq("draft_confirmed" not in t5, True, "repair clears orphan draft_confirmed on inbox")
+        eq(t5["created_at"], "2026-12-11T23:12:27Z", "repair backfills created_at from earliest checkpoint")
+        t6 = load(drift_store, "T-006")
+        eq(t6["status"], "doing", "repair never changes stale doing status")
+
     print(f"PASS {checks} checks")
 
 

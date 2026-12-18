@@ -74,9 +74,10 @@ local model = {}
 -- and approval/`ready` arrives with the GitHub gate still TODO.
 model.FLOW = { "inbox", "open", "doing", "review", "done" }
 
--- Board group order for display: the flow, with `draft` (agent proposal
--- awaiting approval) after `inbox` and `blocked` between `doing`/`review`.
-model.GROUPS = { "inbox", "draft", "open", "doing", "blocked", "review", "done" }
+-- Board group order for display: work needing human attention first
+-- (review, blocked), then active work (doing), approved queue (open),
+-- proposals (draft), raw inbox, and completed work last.
+model.GROUPS = { "review", "blocked", "doing", "open", "draft", "inbox", "done" }
 
 function model.status_rank(status: string?): number
 	for i, s in model.GROUPS do
@@ -84,7 +85,29 @@ function model.status_rank(status: string?): number
 			return i
 		end
 	end
-	return 2 -- unknown statuses sit with `open`
+	return 4 -- unknown statuses sit with `open`
+end
+
+function model.priority_rank(priority: string?): number
+	if priority == "P0" then
+		return 1
+	elseif priority == "P1" then
+		return 2
+	elseif priority == "P2" then
+		return 3
+	end
+	return 4
+end
+
+function model.cycle_priority(priority: string?): string?
+	if priority == nil or priority == "" then
+		return "P0"
+	elseif priority == "P0" then
+		return "P1"
+	elseif priority == "P1" then
+		return "P2"
+	end
+	return nil
 end
 
 local function group_of(t: Ticket): string
@@ -96,14 +119,25 @@ local function group_of(t: Ticket): string
 	return "open"
 end
 
--- Tickets in board order: grouped by status, file order kept within a group.
+-- Tickets in board order: grouped by attention-first status, then priority
+-- (P0 -> P1 -> P2 -> none), keeping file order for ties.
 function model.grouped(tickets: { Ticket }): { Ticket }
 	local out: { Ticket } = {}
 	for _, group in model.GROUPS do
-		for _, t in tickets do
+		local bucket: { { t: Ticket, idx: number, pri: number } } = {}
+		for idx, t in tickets do
 			if group_of(t) == group then
-				table.insert(out, t)
+				table.insert(bucket, { t = t, idx = idx, pri = model.priority_rank(t.priority) })
 			end
+		end
+		table.sort(bucket, function(a, b)
+			if a.pri ~= b.pri then
+				return a.pri < b.pri
+			end
+			return a.idx < b.idx
+		end)
+		for _, item in bucket do
+			table.insert(out, item.t)
 		end
 	end
 	return out
@@ -731,6 +765,175 @@ function model.clamp_selected(selected: number, count: number): number
 		return count
 	end
 	return selected
+end
+
+export type Diagnostic = {
+	severity: string, -- "error" | "warning" | "info"
+	code: string,
+	ticket: string?,
+	message: string,
+}
+
+local function is_valid_session_id(id: any): boolean
+	if type(id) ~= "string" then
+		return false
+	end
+	if string.match(id, "^ses_[%w_%-]+$") ~= nil then
+		return true
+	end
+	if #id == 36 and string.match(id, "^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil then
+		return true
+	end
+	return false
+end
+
+local function known_status(status: any): boolean
+	for _, g in model.GROUPS do
+		if g == status then
+			return true
+		end
+	end
+	return false
+end
+
+-- Pure fail-closed store diagnostics (T-015): never mutates tickets, never
+-- invents state. `live_panes` is an optional map of tostring(pane) -> { alive, state, exited }.
+function model.diagnose(
+	tickets: { Ticket },
+	projects: { [string]: any }?,
+	live_panes: { [string]: any }?
+): { Diagnostic }
+	local out: { Diagnostic } = {}
+	local seen_ids: { [string]: boolean } = {}
+	local has_live = type(live_panes) == "table" and next(live_panes) ~= nil
+
+	local function add(severity: string, code: string, ticket_id: string?, message: string)
+		table.insert(out, {
+			severity = severity,
+			code = code,
+			ticket = ticket_id,
+			message = message,
+		})
+	end
+
+	for _, t in tickets do
+		local id = t.id
+		if id == nil or id == "" then
+			add("error", "missing-id", nil, "Ticket row is missing an id")
+		else
+			if seen_ids[id] then
+				add("error", "duplicate-id", id, id .. " appears more than once in tickets.jsonl")
+			end
+			seen_ids[id] = true
+		end
+
+		local status = t.status
+		if not known_status(status) then
+			add("error", "invalid-status", id, "Unknown status: " .. tostring(status))
+		end
+
+		if status == "doing" then
+			local pane_id = t.pane or (t.resume and t.resume.pane)
+			if pane_id == nil then
+				add("warning", "stale-doing", id, "In doing with no linked agent pane")
+			elseif has_live then
+				local info = (live_panes :: any)[tostring(pane_id)]
+				if info == nil or info.exited ~= nil or info.alive == false then
+					add("warning", "stale-doing", id, "In doing, but pane #" .. tostring(pane_id) .. " is not running")
+				end
+			end
+		end
+
+		if t.pane ~= nil and has_live and status ~= "done" then
+			local info = (live_panes :: any)[tostring(t.pane)]
+			if info == nil or info.exited ~= nil or info.alive == false then
+				add("info", "dead-pane", id, "Linked pane #" .. tostring(t.pane) .. " is no longer open")
+			end
+		end
+
+		if status == "draft" then
+			if t.draft_title == nil or t.draft_title == "" then
+				add("warning", "incomplete-draft", id, "Draft ticket has no proposed title")
+			end
+			if t.draft_base == nil or t.draft_base == "" then
+				add("warning", "missing-draft-base", id, "Draft lacks draft_base hash (approval will refuse)")
+			end
+			if t.visual and not model.is_png_digest(t.proposal_png) then
+				add("warning", "visual-missing-proposal", id, "Visual draft is missing a proposal screenshot")
+			end
+		end
+
+		if status == "review" and t.visual and not model.is_png_digest(t.after_png) then
+			add("warning", "visual-missing-after", id, "Visual review is missing an after screenshot")
+		end
+
+		if (status == "open" or status == "doing") and (t.scope == nil or model.trim(t.scope) == "") then
+			add("info", "empty-scope", id, "Active ticket has no scope recorded")
+		end
+
+		if (status == "open" or status == "doing") and (t.acceptance == nil or #t.acceptance == 0) then
+			add("info", "empty-acceptance", id, "Active ticket has no acceptance criteria")
+		end
+
+		if t.created_at == nil or t.created_at == "" then
+			add("info", "missing-created-at", id, "Missing created_at timestamp")
+		end
+
+		if t.project ~= nil and t.project ~= "" and projects ~= nil and next(projects) ~= nil and projects[t.project] == nil then
+			add("warning", "unknown-project", id, "Project '" .. t.project .. "' is not in projects.jsonl")
+		end
+
+		if t.resume ~= nil and t.resume.session ~= nil and not is_valid_session_id(t.resume.session) then
+			add("warning", "invalid-session", id, "Malformed saved session id: " .. tostring(t.resume.session))
+		end
+
+		if type(t.checkpoints) == "table" and #t.checkpoints > 0 then
+			local dupes = 0
+			local has_completed = false
+			local prev_sig: string? = nil
+			for _, cp in t.checkpoints do
+				if cp.kind == "completed" then
+					has_completed = true
+				end
+				local has_detail = type(cp.detail) == "table" and next(cp.detail) ~= nil
+				local sig = if has_detail then nil else (tostring(cp.kind) .. "|" .. tostring(cp.by))
+				if prev_sig ~= nil and sig ~= nil and sig == prev_sig then
+					dupes += 1
+				end
+				prev_sig = sig
+			end
+			if dupes > 0 then
+				add("warning", "duplicate-checkpoints", id, tostring(dupes) .. " duplicate detail-less checkpoint(s)")
+			end
+			if has_completed and (status == "inbox" or status == "draft") then
+				add("error", "invalid-transition", id, "Status is " .. tostring(status) .. " but history contains a completed checkpoint")
+			end
+		end
+
+		if status == "inbox" and type(t.draft_confirmed) == "table" and #t.draft_confirmed > 0 then
+			add("warning", "orphan-draft-confirmed", id, "Inbox ticket carries stale draft_confirmed metadata")
+		end
+
+		if status == "done" then
+			local has_evidence = (t.hb_done ~= nil and t.hb_done ~= "")
+				or (type(t.hb_checks) == "table" and #t.hb_checks > 0)
+				or ((t :: any).resolution ~= nil and (t :: any).resolution ~= "")
+			if not has_evidence then
+				add("info", "done-without-evidence", id, "Done ticket has no recorded evidence or resolution")
+			end
+		end
+	end
+
+	local rank: { [string]: number } = { error = 1, warning = 2, info = 3 }
+	table.sort(out, function(a, b)
+		local ra = rank[a.severity] or 9
+		local rb = rank[b.severity] or 9
+		if ra ~= rb then
+			return ra < rb
+		end
+		return tostring(a.ticket or "") < tostring(b.ticket or "")
+	end)
+	return out
 end
 
 return model

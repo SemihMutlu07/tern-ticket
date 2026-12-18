@@ -118,17 +118,17 @@ absent(migrated, "# T-040: Old title", "legacy migration drops the old title")
 has(migrated, "New scope after review", "legacy migration writes the current scope")
 has(migrated, "keep this note", "legacy migration keeps user notes")
 local grouped = model.grouped({
-	{ id = "T-001", status = "doing" },
-	{ id = "T-002", status = "open" },
+	{ id = "T-001", status = "doing", priority = "P1" },
+	{ id = "T-002", status = "open", priority = "P2" },
 	{ id = "T-003", status = "blocked" },
-	{ id = "T-004", status = "weird" },
-	{ id = "T-005", status = "doing" },
+	{ id = "T-004", status = "weird", priority = "P0" },
+	{ id = "T-005", status = "doing", priority = "P0" },
 })
-eq(grouped[1].id, "T-002", "grouped: open first")
-eq(grouped[2].id, "T-004", "grouped: unknown sits with open")
-eq(grouped[3].id, "T-001", "grouped: doing keeps file order")
-eq(grouped[4].id, "T-005", "grouped: doing second")
-eq(grouped[5].id, "T-003", "grouped: blocked after doing")
+eq(grouped[1].id, "T-003", "grouped: blocked before doing")
+eq(grouped[2].id, "T-005", "grouped: doing P0 sorted first")
+eq(grouped[3].id, "T-001", "grouped: doing P1 second")
+eq(grouped[4].id, "T-004", "grouped: unknown sits with open (P0 first)")
+eq(grouped[5].id, "T-002", "grouped: open P2 after P0")
 
 -- hand-back section, splice, clearing
 local hb_section = model.handback_section({ id = "T-001" }, "/x/handback.py", "/data/tickets.jsonl")
@@ -402,7 +402,7 @@ end
 local state = captured.init(cx, {}, nil)
 eq(#state.tickets, 3, "loaded 3 tickets")
 
--- Display order is grouped by status: T-002 open, T-001 doing, T-010 review.
+-- Display order is attention-first: T-010 review, T-001 doing, T-002 open.
 local function by_id(st: any, id: string): any
 	for _, t in st.tickets do
 		if t.id == id then
@@ -411,8 +411,28 @@ local function by_id(st: any, id: string): any
 	end
 	error("no ticket " .. id)
 end
+local function visible_list(st: any): { any }
+	local out = {}
+	for _, t in st.tickets do
+		local s = model.GROUPS[model.status_rank(t.status)]
+		local ok = true
+		if st.status_filter ~= nil then
+			ok = s == st.status_filter
+		elseif st.view == "my" then
+			ok = s == "review" or s == "blocked" or s == "doing" or s == "open"
+		elseif st.view == "inbox" then
+			ok = s == "inbox" or s == "draft"
+		elseif st.view == "project" then
+			ok = t.project ~= nil and t.project ~= "" and (st.project_filter == nil or t.project == st.project_filter)
+		end
+		if ok then
+			table.insert(out, t)
+		end
+	end
+	return model.grouped(out)
+end
 local function goto_id(st: any, id: string)
-	for i, t in model.grouped(st.tickets) do
+	for i, t in visible_list(st) do
 		if t.id == id then
 			st.selected = i
 			return
@@ -421,23 +441,23 @@ local function goto_id(st: any, id: string)
 	error("no display row " .. id)
 end
 local function ticket_at_selection(st: any): any
-	return model.grouped(st.tickets)[st.selected]
+	return visible_list(st)[st.selected]
 end
 
 -- navigation clamps at both ends of the grouped list
-eq(ticket_at_selection(state).id, "T-002", "first row is the open ticket")
+eq(ticket_at_selection(state).id, "T-010", "first row is the review ticket")
 key(state, "down")
 eq(ticket_at_selection(state).id, "T-001", "down moves in display order")
 key(state, "j")
-eq(ticket_at_selection(state).id, "T-010", "j moves")
+eq(ticket_at_selection(state).id, "T-002", "j moves")
 key(state, "j")
-eq(ticket_at_selection(state).id, "T-010", "j clamps at bottom")
+eq(ticket_at_selection(state).id, "T-002", "j clamps at bottom")
 key(state, "k")
 eq(ticket_at_selection(state).id, "T-001", "k moves")
 key(state, "up")
-eq(ticket_at_selection(state).id, "T-002", "up moves")
+eq(ticket_at_selection(state).id, "T-010", "up moves")
 key(state, "up")
-eq(ticket_at_selection(state).id, "T-002", "up clamps at top")
+eq(ticket_at_selection(state).id, "T-010", "up clamps at top")
 
 -- status cycle and blocked toggle persist, selection stays on the ticket
 goto_id(state, "T-001")
@@ -648,6 +668,9 @@ local function flatten(n: any, out: { string })
 	if type(n.t) == "string" and type(n.s) == "string" then
 		table.insert(out, n.t)
 	end
+	if type(n.p) == "table" and type(n.p.text) == "string" then
+		table.insert(out, n.p.text)
+	end
 	if type(n.badge) == "table" and type(n.badge.text) == "string" then
 		table.insert(out, n.badge.text)
 	end
@@ -687,18 +710,13 @@ local function has_kind(n: any, kind: string): boolean
 	end
 	return false
 end
-eq(has_kind(captured.view(state, cx).main, "stats"), true, "wide view uses stats tiles")
+eq(has_kind(captured.view(state, cx).main, "stats"), false, "wide view replaced wrapped stats tiles with compact filter strip")
 local narrow_main = captured.view(state, { cols = 40 }).main
-eq(has_kind(narrow_main, "stats"), false, "narrow view drops stats tiles")
+eq(has_kind(narrow_main, "stats"), false, "narrow view has no stats tiles")
 texts = {}
 flatten(narrow_main, texts)
 has(table.concat(texts, " "), "Draft", "narrow stats line still names every group")
 has(table.concat(texts, " "), "T-012", "narrow view still lists tickets")
--- edge widths: 84 wide, 83 narrow; exact one-line stats; tiny dock hint
-eq(has_kind(captured.view(state, { cols = 84 }).main, "stats"), false, "cols=84 splits but stats stay one line")
-eq(has_kind(captured.view(state, { cols = 100 }).main, "stats"), false, "cols=100 uses the stats line (tiles would wrap)")
-eq(has_kind(captured.view(state, { cols = 100 }).main, "kv"), true, "cols=100 uses kv-inline stats")
-eq(has_kind(captured.view(state, { cols = 83 }).main, "stats"), false, "cols=83 is narrow")
 
 -- views are filters over the same store; the old table stays as All issues
 eq(state.view, "my", "starts on My issues")
@@ -749,7 +767,7 @@ local function text_nodes(n: any, out: { string })
 end
 local all_texts: { string } = {}
 text_nodes(narrow_main, all_texts)
-local expected_line = "Inbox 0 · Draft 0 · Open 1 · Doing 1 · Blocked 1 · Review 1 · Done 1"
+local expected_line = "Review 1 · Blocked 1 · Doing 1 · Open 1 · Draft 0 · Inbox 0 · Done 1"
 local found_line = false
 for _, t in all_texts do
 	if t == expected_line then
@@ -1112,4 +1130,97 @@ absent(cross_impl_md, "Do NOT implement", "impl removes the stale draft contract
 absent(cross_impl_md, "draft " .. cross_id, "impl removes the obsolete draft command")
 has(cross_impl_md, "My human note", "impl keeps the human note")
 
+-- New Linear workspace + trust/reliability features:
+-- 1. Priority cycling (Shift+P) and project cycling
+state.view = "all"
+goto_id(state, "T-040")
+local t40 = by_id(state, "T-040")
+eq(t40.priority, nil, "new ticket starts without priority")
+captured.key(state, { name = "p", shift = true, ctrl = false, alt = false, meta = false }, cx)
+eq(t40.priority, "P0", "Shift+P cycles nil -> P0")
+captured.key(state, { name = "p", shift = true, ctrl = false, alt = false, meta = false }, cx)
+eq(t40.priority, "P1", "Shift+P cycles P0 -> P1")
+captured.key(state, { name = "p", shift = true, ctrl = false, alt = false, meta = false }, cx)
+eq(t40.priority, "P2", "Shift+P cycles P1 -> P2")
+captured.key(state, { name = "p", shift = true, ctrl = false, alt = false, meta = false }, cx)
+eq(t40.priority, nil, "Shift+P cycles P2 -> nil")
+
+-- 2. Status filter pills toggle and clear on Esc
+captured.event(state, { ev = "action", act = "filter:doing" }, cx)
+eq(state.status_filter, "doing", "filter pill sets status_filter")
+key(state, "escape")
+eq(state.status_filter, nil, "Esc clears active status_filter")
+
+-- 3. Live agent telemetry renders Working / Needs you / No live pane
+t40.status = "doing"
+t40.pane = 901
+kv_store["live-panes"] = {
+	["901"] = { alive = true, state = "waiting_input", last_message = "Approve migration?" },
+}
+flush_timers()
+texts = {}
+flatten(captured.view(state, cx).main, texts)
+local live_text = table.concat(texts, " ")
+has(live_text, "Needs you", "waiting agent shows Needs you badge")
+has(live_text, "Approve migration?", "waiting agent shows live message")
+
+-- 4. Immediate dispatch error does not flip ticket status
+local err_ticket = { id = "T-041", title = "Fail dispatch", status = "open" }
+table.insert(state.tickets, err_ticket)
+goto_id(state, "T-041")
+kv_store["dispatch-intent"] = nil
+key(state, "enter")
+kv_store["dispatch-result"] = { ticket = "T-041", error = "cwd does not exist" }
+flush_timers()
+eq(by_id(state, "T-041").status, "open", "failed dispatch leaves ticket in open")
+has(state.message or "", "cwd does not exist", "failed dispatch surfaces error immediately")
+
+-- 5. Resume result feedback from window.luau
+err_ticket.resume = { last = "Checked", next = "Continue", session = "ses_test123", cwd = "/tmp" }
+key(state, "g")
+kv_store["resume-result"] = { ticket = "T-041", ok = true, mode = "recreated", pane = 444, source = "OpenCode" }
+flush_timers()
+has(state.message or "", "reopened OpenCode", "resume result reports recreated pane")
+
+-- 6. Integrity doctor (model.diagnose + overlay)
+local clean_diags = model.diagnose({
+	{ id = "T-100", title = "Clean", status = "open", scope = "Do X", acceptance = { "Passes" }, created_at = "2026-12-12T00:00:00Z" },
+}, {}, {})
+eq(#clean_diags, 0, "valid store produces zero diagnostics")
+
+local broken_diags = model.diagnose({
+	{
+		id = "T-200",
+		title = "Stale doing",
+		status = "doing",
+		pane = 999,
+		project = "ghost",
+		checkpoints = {
+			{ seq = 1, kind = "completed", by = "you", at = "2026-12-12T00:00:00Z" },
+			{ seq = 2, kind = "completed", by = "you", at = "2026-12-12T00:00:01Z" },
+		},
+	},
+	{ id = "T-201", title = "Invalid inbox", status = "inbox", draft_confirmed = { "project" }, checkpoints = { { seq = 1, kind = "completed", by = "you", at = "2026-12-12T00:00:00Z" } } },
+}, { ["tern-ticket"] = { slug = "tern-ticket", cwd = "/tmp" } }, { ["100"] = { alive = true, state = "idle" } })
+local diag_codes: { [string]: boolean } = {}
+for _, d in broken_diags do
+	diag_codes[d.code] = true
+end
+eq(diag_codes["stale-doing"], true, "diagnose catches stale doing")
+eq(diag_codes["dead-pane"], true, "diagnose catches dead pane")
+eq(diag_codes["unknown-project"], true, "diagnose catches unknown project")
+eq(diag_codes["duplicate-checkpoints"], true, "diagnose catches duplicate checkpoints")
+eq(diag_codes["invalid-transition"], true, "diagnose catches completed checkpoint on inbox")
+eq(diag_codes["orphan-draft-confirmed"], true, "diagnose catches orphan draft_confirmed")
+eq(diag_codes["missing-created-at"], true, "diagnose catches missing created_at")
+
+-- Doctor overlay opens with ! and jumps to ticket
+key(state, "1", "!")
+eq(state.doctor_open, true, "! opens doctor overlay")
+eq(has_kind(captured.view(state, cx).layer, "overlay"), true, "doctor overlay renders")
+captured.event(state, { ev = "action", act = "jump:T-041" }, cx)
+eq(state.doctor_open, false, "jumping from doctor closes overlay")
+eq(ticket_at_selection(state).id, "T-041", "jump selects the target ticket")
+
 print(string.format("PASS %d checks", checks))
+

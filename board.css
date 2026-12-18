@@ -1,33 +1,722 @@
-/* Ticket Board layout: grouped list beside the selected ticket's card.
-   Scoped to this plugin's block surface, like omp-stats' stats.css. */
+/* Ticket Board: Linear-inspired workspace shell using Tern theme tokens only. */
+
+[data-surface='plugin.ticket-board.board'] {
+	font-family: var(--sans);
+	color: var(--t1);
+	/* Theme-aware selection surfaces. Native --accent-fill is an OPAQUE accent
+	   (light-dark(#2f63f0, #2a5fe0)): as a row/active background it forces
+	   --t1/--t2/--t3 body text onto a saturated tile, which loses contrast.
+	   These are translucent accent tints over the panel plus a solid accent
+	   indicator, so foreground tokens keep their designed contrast in both
+	   light and dark themes. */
+	--tb-fill: rgb(from var(--accent) r g b / 10%);
+	--tb-fill-strong: rgb(from var(--accent) r g b / 16%);
+	--tb-line: rgb(from var(--accent) r g b / 48%);
+	/* Accent-hued text that clears >= 4.5:1 on the 16% accent wash in both light & dark themes. */
+	--tb-accent-text: color-mix(in oklab, var(--accent), var(--t1) 55%);
+	/* Spacing rhythm (issue #43: 248 sidebar / 40 outer pad / 20 section & card gap / 12 inner pad) */
+	--tb-rail-w: 248px;
+	--tb-pad-outer: 40px;
+	--tb-gap-section: 20px;
+	--tb-gap-card: 20px;
+	--tb-pad-inner: 12px;
+}
+
+@media (max-width: 1120px) {
+	[data-surface='plugin.ticket-board.board'] {
+		--tb-rail-w: 220px;
+		--tb-pad-outer: 20px;
+	}
+}
+
+/* ── Topbar ───────────────────────────────────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-topbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 14px var(--tb-pad-outer);
+	border-bottom: 1px solid var(--l2);
+}
+[data-surface='plugin.ticket-board.board'] .tb-topbar-left {
+	display: flex;
+	align-items: baseline;
+	gap: 10px;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-brand {
+	font-size: 15px;
+	font-weight: 650;
+	letter-spacing: -0.01em;
+	color: var(--t1);
+	white-space: nowrap;
+}
+[data-surface='plugin.ticket-board.board'] .tb-view-meta {
+	font-size: 12px;
+	color: var(--t3, var(--sf-c-muted));
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+[data-surface='plugin.ticket-board.board'] .tb-topbar-right {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+/* ── Compact status filter strip (replaces wrapped KPI wall) ──────────── */
+[data-surface='plugin.ticket-board.board'] .tb-filter-strip {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	padding: 8px 0 4px;
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 5px 11px;
+	border-radius: var(--r-ctl, 6px);
+	border: 1px solid transparent;
+	background: transparent;
+	font-size: 12px;
+	color: var(--t2, var(--sf-c-muted));
+	cursor: pointer;
+	white-space: nowrap;
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill:hover {
+	background: var(--l1);
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill.tb-on {
+	background: var(--tb-fill-strong, rgb(from var(--accent) r g b / 16%));
+	border-color: var(--tb-line, rgb(from var(--accent) r g b / 48%));
+	color: var(--tb-accent-text, var(--t1));
+	font-weight: 600;
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill.tb-zero {
+	color: var(--t3, var(--sf-c-dim));
+	opacity: 1;
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill.tb-zero .tb-fpill-n {
+	color: var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill.tb-zero.tb-on {
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill-n {
+	font-family: var(--mono);
+	font-size: 11px;
+	color: var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-fpill.tb-on .tb-fpill-n {
+	color: var(--tb-accent-text, var(--t1));
+}
+
+/* ── Health / trust pill ──────────────────────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-health {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 9px;
+	border-radius: var(--r-ctl, 6px);
+	border: 1px solid var(--l2);
+	background: var(--panel);
+	font-size: 11px;
+	color: var(--t2, var(--sf-c-muted));
+	cursor: pointer;
+	white-space: nowrap;
+}
+[data-surface='plugin.ticket-board.board'] .tb-health:hover {
+	background: var(--l1);
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-health-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	flex: none;
+	background: var(--ok);
+}
+[data-surface='plugin.ticket-board.board'] .tb-health.tb-warn {
+	border-color: rgb(from var(--warn) r g b / 50%);
+	color: color-mix(in oklab, var(--warn), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-health.tb-warn .tb-health-dot {
+	background: var(--warn);
+}
+[data-surface='plugin.ticket-board.board'] .tb-health.tb-err {
+	border-color: rgb(from var(--bad) r g b / 55%);
+	color: color-mix(in oklab, var(--bad), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-health.tb-err .tb-health-dot {
+	background: var(--bad);
+}
+
+/* ── 3-Pane Linear Workspace ──────────────────────────────────────────── */
 [data-surface='plugin.ticket-board.board'] .tb-workspace {
 	display: flex;
-	gap: 16px;
-	align-items: flex-start;
+	gap: 0;
+	align-items: stretch;
+	min-width: 0;
 }
 [data-surface='plugin.ticket-board.board'] .tb-rail {
-	flex: 0 0 150px;
+	flex: 0 0 var(--tb-rail-w, 248px);
 	min-width: 0;
+	padding: var(--tb-gap-section, 20px) 16px;
+	border-right: 1px solid var(--l2);
+	display: flex;
+	flex-direction: column;
+	gap: var(--tb-gap-section, 20px);
 }
 [data-surface='plugin.ticket-board.board'] .tb-main {
 	flex: 1 1 auto;
 	min-width: 0;
+	padding: var(--tb-gap-section, 20px) var(--tb-pad-outer, 40px) var(--tb-pad-outer, 40px);
+	display: flex;
+	flex-direction: column;
+	gap: var(--tb-gap-section, 20px);
 }
 [data-surface='plugin.ticket-board.board'] .tb-split {
 	display: flex;
-	flex-wrap: wrap;
-	gap: 16px;
+	gap: 0;
 	align-items: flex-start;
+	min-width: 0;
 }
 [data-surface='plugin.ticket-board.board'] .tb-list {
-	flex: 1 1 280px;
+	flex: 1 1 360px;
 	min-width: 0;
+	padding-right: var(--tb-gap-section, 20px);
+	display: flex;
+	flex-direction: column;
+	gap: var(--tb-gap-card, 20px);
 }
 [data-surface='plugin.ticket-board.board'] .tb-detail {
-	flex: 1 1 320px;
-	max-width: 320px;
+	flex: 0 0 400px;
+	max-width: 440px;
+	min-width: 320px;
+	padding: 4px 0 var(--tb-gap-section, 20px) var(--tb-gap-section, 20px);
+	border-left: 1px solid var(--l2);
+	display: flex;
+	flex-direction: column;
+	gap: var(--tb-gap-card, 20px);
+}
+[data-surface='plugin.ticket-board.board'] .tb-detail-narrow {
+	padding: var(--tb-pad-inner, 12px);
+	border: 1px solid var(--l2);
+	border-radius: var(--r-card, 8px);
+	background: var(--panel);
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+/* ── Rail Navigation ──────────────────────────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-rail-group {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+[data-surface='plugin.ticket-board.board'] .tb-rail-head {
+	font-size: 10px;
+	font-weight: 650;
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	color: var(--t3, var(--sf-c-dim));
+	padding: 4px 8px 3px;
+}
+[data-surface='plugin.ticket-board.board'] .tb-nav-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 5px 8px;
+	border-radius: var(--r-ctl, 6px);
+	font-size: 12.5px;
+	color: var(--t2, var(--sf-c-muted));
+	cursor: pointer;
 	min-width: 0;
 }
+[data-surface='plugin.ticket-board.board'] .tb-nav-item:hover {
+	background: var(--l1);
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-nav-item.tb-active {
+	background: var(--tb-fill-strong, rgb(from var(--accent) r g b / 16%));
+	color: var(--t1);
+	font-weight: 600;
+	box-shadow: inset 2px 0 0 var(--accent);
+}
+[data-surface='plugin.ticket-board.board'] .tb-nav-label {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-nav-count {
+	font-family: var(--mono);
+	font-size: 10.5px;
+	color: var(--t3, var(--sf-c-dim));
+	padding: 0 5px;
+	border-radius: 99px;
+	background: var(--l1);
+	flex: none;
+}
+[data-surface='plugin.ticket-board.board'] .tb-nav-item.tb-active .tb-nav-count {
+	background: rgb(from var(--accent) r g b / 14%);
+	color: var(--tb-accent-text, var(--t1));
+}
+[data-surface='plugin.ticket-board.board'] .tb-rail-foot {
+	margin-top: auto;
+	padding-top: 10px;
+	border-top: 1px solid var(--l2);
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+[data-surface='plugin.ticket-board.board'] .tb-trust-line {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 11px;
+	color: var(--t3, var(--sf-c-muted));
+	padding: 3px 6px;
+	border-radius: 5px;
+	cursor: pointer;
+}
+[data-surface='plugin.ticket-board.board'] .tb-trust-line:hover {
+	background: var(--l1);
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-nav-compact {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+	padding: 2px 0;
+}
+
+/* ── Status Glyphs (Linear-style circles) ─────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-glyph {
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	box-sizing: border-box;
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 9px;
+	font-weight: 700;
+	line-height: 1;
+}
+[data-surface='plugin.ticket-board.board'] .tb-glyph-open {
+	border: 1.8px solid var(--t3, var(--sf-c-muted));
+}
+[data-surface='plugin.ticket-board.board'] .tb-glyph-doing {
+	border: 2px solid var(--warn);
+	border-right-color: transparent;
+}
+[data-surface='plugin.ticket-board.board'] .tb-glyph-review {
+	border: 2px solid var(--ok);
+	box-shadow: 0 0 0 2px rgb(from var(--ok) r g b / 18%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-glyph-blocked {
+	border: 2px solid var(--bad);
+	color: var(--bad);
+}
+[data-surface='plugin.ticket-board.board'] .tb-glyph-draft {
+	border: 1.8px dashed var(--accent);
+}
+[data-surface='plugin.ticket-board.board'] .tb-glyph-inbox {
+	border: 1.6px dotted var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-glyph-done {
+	background: var(--ok);
+	color: var(--panel);
+}
+
+/* ── Issue Groups & Custom Rows ───────────────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-group {
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--l2);
+	border-radius: var(--r-card, 8px);
+	overflow: hidden;
+	background: var(--panel);
+}
+[data-surface='plugin.ticket-board.board'] .tb-group-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 8px var(--tb-pad-inner, 12px);
+	background: var(--l1);
+	border-bottom: 1px solid var(--l2);
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-group-count {
+	font-family: var(--mono);
+	font-size: 11px;
+	font-weight: 500;
+	color: var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-group-hint {
+	margin-left: auto;
+	font-size: 11px;
+	font-weight: 400;
+	color: var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-row {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	padding: var(--tb-pad-inner, 12px) 16px;
+	border-bottom: 1px solid var(--l2);
+	border-left: 3px solid transparent;
+	cursor: pointer;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-row:last-child {
+	border-bottom: none;
+}
+[data-surface='plugin.ticket-board.board'] .tb-row:hover {
+	background: var(--l1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-sel {
+	background: var(--tb-fill-strong, rgb(from var(--accent) r g b / 16%));
+	border-left-color: var(--accent);
+}
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-sel .tb-title {
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-sel .tb-id,
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-sel .tb-sub {
+	color: var(--t2, var(--t3));
+}
+/* Done rows keep their muted hierarchy through text tokens, not a blanket
+   opacity that drags every child (chips, ids, counts) below legibility. */
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-done-row .tb-title {
+	color: var(--t2, var(--t1));
+}
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-done-row.tb-sel .tb-title {
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-done-row .tb-id,
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-done-row .tb-sub {
+	color: var(--t3, var(--sf-c-muted));
+}
+[data-surface='plugin.ticket-board.board'] .tb-row-l1 {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-row-l2 {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding-left: 24px;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-id {
+	font-family: var(--mono);
+	font-size: 11px;
+	color: var(--t3, var(--sf-c-dim));
+	flex: none;
+}
+[data-surface='plugin.ticket-board.board'] .tb-title {
+	font-size: 13px;
+	font-weight: 520;
+	color: var(--t1);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	flex: 1 1 auto;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-sub {
+	font-size: 11.5px;
+	color: var(--t3, var(--sf-c-muted));
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	flex: 1 1 auto;
+	min-width: 0;
+}
+/* Semantic hues keep their meaning while the text itself is mixed toward the
+   theme foreground: native --warn/--ok/--bad are indicator colors, too light
+   on a light panel to carry small body text. */
+[data-surface='plugin.ticket-board.board'] .tb-sub.tb-sub-warn {
+	color: color-mix(in oklab, var(--warn), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-sub.tb-sub-err {
+	color: color-mix(in oklab, var(--bad), var(--t1) 55%);
+}
+
+/* ── Priority & Metadata Chips ────────────────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-pri {
+	font-family: var(--mono);
+	font-size: 10px;
+	font-weight: 650;
+	padding: 1px 5px;
+	border-radius: 4px;
+	border: 1px solid var(--l3);
+	color: var(--t3, var(--sf-c-muted));
+	flex: none;
+}
+[data-surface='plugin.ticket-board.board'] .tb-pri-p0 {
+	border-color: rgb(from var(--bad) r g b / 55%);
+	background: rgb(from var(--bad) r g b / 14%);
+	color: color-mix(in oklab, var(--bad), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-pri-p1 {
+	border-color: rgb(from var(--warn) r g b / 55%);
+	background: rgb(from var(--warn) r g b / 12%);
+	color: color-mix(in oklab, var(--warn), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-pri-p2 {
+	border-color: var(--l2);
+	color: var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	font-size: 11px;
+	padding: 2px 8px;
+	border-radius: var(--r-chip, 6px);
+	border: 1px solid transparent;
+	background: var(--chip-bg, var(--l1));
+	color: var(--t2, var(--sf-c-muted));
+	white-space: nowrap;
+	flex: none;
+}
+[data-surface='plugin.ticket-board.board'] .tb-chip-proj {
+	background: var(--tb-fill, rgb(from var(--accent) r g b / 9%));
+	color: var(--tb-accent-text, var(--t2));
+}
+[data-surface='plugin.ticket-board.board'] .tb-chip-ms {
+	font-family: var(--mono);
+	color: var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-chip-live {
+	border-color: rgb(from var(--ok) r g b / 50%);
+	background: rgb(from var(--ok) r g b / 12%);
+	color: color-mix(in oklab, var(--ok), var(--t1) 55%);
+	font-weight: 550;
+}
+[data-surface='plugin.ticket-board.board'] .tb-chip-wait {
+	border-color: rgb(from var(--warn) r g b / 55%);
+	background: rgb(from var(--warn) r g b / 15%);
+	color: color-mix(in oklab, var(--warn), var(--t1) 55%);
+	font-weight: 600;
+}
+[data-surface='plugin.ticket-board.board'] .tb-chip-stale {
+	border-color: rgb(from var(--warn) r g b / 45%);
+	background: rgb(from var(--warn) r g b / 8%);
+	color: color-mix(in oklab, var(--warn), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-chip-claim {
+	border-color: rgb(from var(--ok) r g b / 50%);
+	background: rgb(from var(--ok) r g b / 10%);
+	color: color-mix(in oklab, var(--ok), var(--t1) 55%);
+}
+/* Inside the selected row, badges and tags sit on the opaque panel surface so
+   their semantic colors stay indicators instead of text over the accent tint. */
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-sel .tb-pri,
+[data-surface='plugin.ticket-board.board'] .tb-row.tb-sel .tb-chip {
+	background: var(--panel);
+}
+
+/* ── Docked Right Inspector ───────────────────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-ins-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding-bottom: 6px;
+	border-bottom: 1px solid var(--l2);
+}
+[data-surface='plugin.ticket-board.board'] .tb-ins-id-row {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-ins-id {
+	font-family: var(--mono);
+	font-size: 12px;
+	font-weight: 650;
+	color: var(--t2, var(--sf-c-muted));
+}
+[data-surface='plugin.ticket-board.board'] .tb-ins-title {
+	font-size: 15px;
+	font-weight: 650;
+	line-height: 1.35;
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-props {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: var(--tb-pad-inner, 12px);
+	border: 1px solid var(--l2);
+	border-radius: var(--r-card, 10px);
+	background: var(--panel);
+}
+[data-surface='plugin.ticket-board.board'] .tb-prop-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	font-size: 12px;
+	min-width: 0;
+}
+[data-surface='plugin.ticket-board.board'] .tb-prop-k {
+	color: var(--t3, var(--sf-c-dim));
+	flex: 0 0 74px;
+	font-size: 11.5px;
+}
+[data-surface='plugin.ticket-board.board'] .tb-prop-v {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex: 1 1 auto;
+	min-width: 0;
+	color: var(--t1);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+[data-surface='plugin.ticket-board.board'] .tb-prop-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 7px;
+	border-radius: 5px;
+	border: 1px solid var(--l2);
+	background: var(--l1);
+	color: var(--t1);
+	font-size: 11.5px;
+	cursor: pointer;
+}
+[data-surface='plugin.ticket-board.board'] .tb-prop-btn:hover {
+	border-color: var(--accent);
+	background: var(--tb-fill, rgb(from var(--accent) r g b / 10%));
+	color: var(--t1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-mono-path {
+	font-family: var(--mono);
+	font-size: 11px;
+	color: var(--t3, var(--sf-c-muted));
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* ── Inspector Callouts (Handoff, Agent Claim, Draft, Sections) ───────── */
+[data-surface='plugin.ticket-board.board'] .tb-handoff {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: var(--tb-pad-inner, 12px);
+	border: 1px solid var(--l2);
+	border-radius: var(--r-card, 10px);
+	background: var(--panel);
+}
+[data-surface='plugin.ticket-board.board'] .tb-micro {
+	font-size: 10px;
+	font-weight: 650;
+	letter-spacing: 0.06em;
+	text-transform: uppercase;
+	color: var(--t3, var(--sf-c-dim));
+}
+[data-surface='plugin.ticket-board.board'] .tb-handoff-text {
+	font-size: 12.5px;
+	line-height: 1.4;
+	color: var(--t2, var(--t1));
+}
+[data-surface='plugin.ticket-board.board'] .tb-next-box {
+	padding-left: 9px;
+	border-left: 2px solid var(--accent);
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+[data-surface='plugin.ticket-board.board'] .tb-next-text {
+	font-size: 12.5px;
+	line-height: 1.4;
+	color: var(--t1);
+	font-weight: 500;
+}
+[data-surface='plugin.ticket-board.board'] .tb-claim {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: var(--tb-pad-inner, 12px);
+	border: 1px solid rgb(from var(--warn) r g b / 45%);
+	border-radius: var(--r-card, 8px);
+	background: rgb(from var(--warn) r g b / 8%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-claim-head {
+	font-size: 11px;
+	font-weight: 650;
+	letter-spacing: 0.03em;
+	color: color-mix(in oklab, var(--warn), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-draft-box {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: var(--tb-pad-inner, 12px);
+	border: 1px solid rgb(from var(--accent) r g b / 40%);
+	border-radius: var(--r-card, 8px);
+	background: rgb(from var(--accent) r g b / 8%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-sec {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding-top: 12px;
+	border-top: 1px solid var(--l2);
+}
+[data-surface='plugin.ticket-board.board'] .tb-sec-body {
+	font-size: 12.5px;
+	line-height: 1.45;
+	color: var(--t2, var(--t1));
+}
+[data-surface='plugin.ticket-board.board'] .tb-check-item {
+	display: flex;
+	align-items: flex-start;
+	gap: 6px;
+	font-size: 12px;
+	line-height: 1.4;
+	color: var(--t2, var(--t1));
+}
+[data-surface='plugin.ticket-board.board'] .tb-activity-item {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	font-size: 11.5px;
+	color: var(--t3, var(--sf-c-muted));
+}
+[data-surface='plugin.ticket-board.board'] .tb-activity-time {
+	font-family: var(--mono);
+	font-size: 10.5px;
+	color: var(--t3, var(--sf-c-dim));
+	flex: none;
+}
+[data-surface='plugin.ticket-board.board'] .tb-activity-actor {
+	font-weight: 600;
+	color: var(--t2, var(--t1));
+	flex: none;
+}
+
+/* ── Actions & Doctor Overlay ─────────────────────────────────────────── */
 [data-surface='plugin.ticket-board.board'] [data-role='tb.actions'] {
 	flex-wrap: wrap;
 	row-gap: 6px;
@@ -38,6 +727,56 @@
 	row-gap: 6px;
 	min-width: 0;
 }
+[data-surface='plugin.ticket-board.board'] .tb-diag-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 7px 10px;
+	border: 1px solid var(--l2);
+	border-radius: 6px;
+	background: var(--panel);
+	cursor: pointer;
+	font-size: 12px;
+}
+[data-surface='plugin.ticket-board.board'] .tb-diag-row:hover {
+	background: var(--l1);
+}
+[data-surface='plugin.ticket-board.board'] .tb-diag-sev {
+	font-family: var(--mono);
+	font-size: 10px;
+	font-weight: 700;
+	text-transform: uppercase;
+	padding: 1px 5px;
+	border-radius: 4px;
+	flex: none;
+}
+[data-surface='plugin.ticket-board.board'] .tb-diag-error {
+	background: rgb(from var(--bad) r g b / 16%);
+	color: color-mix(in oklab, var(--bad), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-diag-warning {
+	background: rgb(from var(--warn) r g b / 16%);
+	color: color-mix(in oklab, var(--warn), var(--t1) 55%);
+}
+[data-surface='plugin.ticket-board.board'] .tb-diag-info {
+	background: var(--l2);
+	color: var(--t2, var(--sf-c-muted));
+}
+[data-surface='plugin.ticket-board.board'] .tb-empty {
+	padding: 28px 16px;
+	text-align: center;
+	border: 1px dashed var(--l2);
+	border-radius: var(--r-card, 8px);
+	color: var(--t3, var(--sf-c-muted));
+	font-size: 12.5px;
+}
 
-/* No @media stacking here: media queries see the WINDOW width, not the
-   pane's. Narrow-vs-split is decided in board.luau from cx.cols. */
+/* ── Dock Bar ─────────────────────────────────────────────────────────── */
+[data-surface='plugin.ticket-board.board'] .tb-dock-hints {
+	padding: 0 12px;
+	font-size: 11px;
+	color: var(--t3, var(--sf-c-dim));
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
